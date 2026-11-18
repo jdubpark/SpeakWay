@@ -55,26 +55,18 @@ final class FloatingPanel: NSPanel {
     }
 
     func show() {
-        let next: PopoverLayout
-        if model.choosingContinuation { next = .continuation }
-        else {
-            switch model.voice.phase {
-            case .idle: next = .launcher
-            case .preparing, .listening, .processing: next = .capture
-            case .ready: next = .result(model.voice.mode)
-            case .failed: next = .failure
-            }
-        }
+        if model.voice.phase == .ready && model.resultPresentation == .dismissed { hide(); return }
+        let next = model.popoverLayout
         if screen == nil || !panel.isVisible || (next == .capture && layout != .capture) {
             let point = NSEvent.mouseLocation
             screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
         }
         guard let screen else { return }
         let frame = next.frame(in: screen.visibleFrame)
-        panel.acceptsKeyboard = next != .capture
+        panel.acceptsKeyboard = !model.voice.busy && next != .capture && next != .compactResult
         // A clicked result may be key. Release it before the next capture so typing
         // and delivery continue to belong to the source application.
-        if next == .capture && panel.isKeyWindow { panel.orderOut(nil) }
+        if (model.voice.busy || next == .compactResult) && panel.isKeyWindow { panel.orderOut(nil) }
         let animate = panel.isVisible && layout != next && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         layout = next
         NSAnimationContext.runAnimationGroup { context in

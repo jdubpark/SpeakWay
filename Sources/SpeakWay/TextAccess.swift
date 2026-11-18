@@ -50,7 +50,29 @@ import SpeakWayCore
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.1)
         guard let value = attribute(kAXFocusedUIElementAttribute, of: application), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
+        let element = value as! AXUIElement
+        // cmux 0.64 can report AXWindow even when its terminal owns the caret.
+        // Resolve only a unique terminal in that window, on capture AND delivery.
+        // Never apply this fallback to another app or a focused non-window control.
+        guard app.bundleIdentifier == "com.cmuxterm.app",
+              attribute(kAXRoleAttribute, of: element) as? String == kAXWindowRole else { return element }
+        let deadline = Date().addingTimeInterval(0.2)
+        return TerminalFocus.resolve(in: element, kind: { node in
+            guard Date() < deadline else { return .otherInput }
+            AXUIElementSetMessagingTimeout(node, 0.02)
+            switch self.attribute(kAXRoleAttribute, of: node) as? String {
+            case kAXTextAreaRole:
+                return self.attribute(kAXHelpAttribute, of: node) as? String == "Terminal content area" ? .terminal : .otherInput
+            case kAXWindowRole, kAXGroupRole, kAXScrollAreaRole, kAXSplitGroupRole: return .container
+            case kAXTextFieldRole, kAXComboBoxRole, kAXSheetRole, "AXWebArea": return .otherInput
+            // Unknown nodes cannot establish that there is no other input.
+            case nil: return .otherInput
+            default: return .ignored
+            }
+        }, children: {
+            guard Date() < deadline else { return nil }
+            return self.attribute(kAXChildrenAttribute, of: $0) as? [AXUIElement]
+        })
     }
 
     private func range(of element: AXUIElement) -> CFRange? {

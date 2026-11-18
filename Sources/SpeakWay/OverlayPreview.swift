@@ -11,13 +11,30 @@ import SpeakWayCore
         CommandLine.arguments.contains("--preview-overlay") || Bundle.main.object(forInfoDictionaryKey: "SpeakWayPreview") as? Bool == true
     }
     static func present(_ state: String, model: AppModel, popover: PopoverController) {
+        if state == "settings" { model.openSettings(); return }
+        if state == "usage" {
+            if model.usage.records.isEmpty {
+                var speech = UsageRecord(mode: .dictate, kind: .speech, model: "gpt-live-transcribe")
+                speech.finishSpeech(sentBytes: 48_000 * 30, providerSeconds: 30, completed: true)
+                model.usage.record(speech)
+                var text = UsageRecord(mode: .ask, kind: .text, model: "gpt-6-luna")
+                text.receiveResponse(Data(#"{"model":"gpt-6-luna","status":"completed","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":200,"cache_write_tokens":100},"output_tokens":500},"output":[{"type":"web_search_call"}]}"#.utf8))
+                model.usage.record(text)
+                var interrupted = UsageRecord(mode: .translate, kind: .text, model: "custom-model")
+                interrupted.interrupt(); model.usage.record(interrupted)
+            }
+            model.openUsage(); return
+        }
         if state == "live typing" { presentLiveTyping(model: model, popover: popover); return }
+        if ["direct paste", "review only", "paste unavailable"].contains(state) {
+            presentCompletion(state, model: model, popover: popover); return
+        }
         if state == "cmux insertion" { presentCmuxInsertion(model: model, popover: popover); return }
         if state == "launcher" { DispatchQueue.main.async { popover.show() }; return }
         if state == "error" { model.voice.reject("Preview: the connection was interrupted before speech could be captured. Try recording again."); return }
         let mode: VoiceMode = state == "translation" ? .translate : state == "search" ? .ask : .dictate
         model.mode = mode
-        let speech = PreviewSpeech(preparing: state == "preparing")
+        let speech = PreviewSpeech(preparing: state == "preparing", bilingual: state == "bilingual")
         let text: String
         var sources: [SourceLink] = []
         switch mode {
@@ -27,11 +44,20 @@ import SpeakWayCore
             sources = [SourceLink(title: "Human Interface Guidelines", url: URL(string: "https://developer.apple.com/design/human-interface-guidelines")!),
                        SourceLink(title: "SwiftUI", url: URL(string: "https://developer.apple.com/swiftui/")!)]
         case .dictate:
-            text = "## Preview meeting notes\n\nMeet in the **large room on Wednesday at two**.\n\n- Review the design.\n- Confirm the next steps.\n\n1. Send the draft to Bob.\n2. Book the room."
+            text = state == "bilingual" ? "내일 meeting은 오후 두 시예요.\n\n- 디자인을 검토해 주세요.\n- Send the draft to Bob." : "## Preview meeting notes\n\nMeet in the **large room on Wednesday at two**.\n\n- Review the design.\n- Confirm the next steps.\n\n1. Send the draft to Bob.\n2. Book the room."
         }
         let previewResult = TextResult(text: state == "long" ? Array(repeating: text, count: 8).joined(separator: "\n\n") : text, sources: sources)
         model.voice.didFinish = { _, _ in model.delivery = "Preview · No text was inserted or saved" }
-        model.voice.start(mode: mode, selection: mode == .translate ? "Meet on Wednesday." : "", settings: Settings(), session: speech) { _ in
+        model.voice.start(mode: mode, selection: mode == .translate ? "Meet on Wednesday." : "", settings: Settings(), session: speech) { _, onPreview in
+            if state.hasPrefix("streaming") {
+                for end in stride(from: 12, through: previewResult.text.count, by: 12) {
+                    onPreview(.preview(String(previewResult.text.prefix(end))))
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                if state == "streaming failure" { throw SpeakWayError.message("Preview: the connection ended before completion. Your transcript is still available.") }
+                onPreview(.preview(previewResult.text))
+                try await Task.sleep(for: .seconds(20))
+            }
             if state == "processing" { try await Task.sleep(for: .seconds(300)) }
             return previewResult
         }
@@ -40,6 +66,44 @@ import SpeakWayCore
                 while model.voice.phase == .preparing { await Task.yield() }
                 if model.voice.phase == .listening { model.voice.finish() }
             }
+        }
+    }
+
+    private static func presentCompletion(_ state: String, model: AppModel, popover: PopoverController) {
+        if state == "paste unavailable" {
+            model.prepareDictationPreview(target: nil, completion: .directPaste)
+            startCompletion(model: model)
+            return
+        }
+        guard let editor = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").first else {
+            model.voice.reject("Open a TextEdit document beginning with ‘SpeakWay completion test:’ first."); return
+        }
+        popover.hide(); editor.activate()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard let target = model.textAccess.capture(), target.app.bundleIdentifier == "com.apple.TextEdit",
+                  target.value?.hasPrefix("SpeakWay completion test:") == true else {
+                model.voice.reject("Preview writes only in a TextEdit document beginning with ‘SpeakWay completion test:’."); return
+            }
+            model.prepareDictationPreview(target: target, completion: state == "review only" ? .popover : .directPaste)
+            startCompletion(model: model)
+        }
+    }
+
+    private static func startCompletion(model: AppModel) {
+        model.voice.start(mode: .dictate, selection: "", settings: model.settings,
+                          session: PreviewSpeech(preparing: false, bilingual: false)) { _, onPreview in
+            let text = "Meet in the large room on Wednesday at two."
+            // Exercise streaming before delivery, where direct paste must stay compact.
+            for preview in ["Meet in the large room", text] {
+                onPreview(.preview(preview))
+                try await Task.sleep(for: .seconds(3))
+            }
+            return TextResult(text: text)
+        }
+        Task {
+            while model.voice.phase == .preparing { await Task.yield() }
+            if model.voice.phase == .listening { model.voice.finish() }
         }
     }
 
@@ -81,7 +145,7 @@ import SpeakWayCore
                     model.delivery = outcome == .terminalSent ? "Preview · Final text sent to cmux as one line" : "Preview · cmux input changed; no text sent"
                 }
             }
-            model.voice.start(mode: .dictate, selection: "", settings: Settings(), session: LivePreviewSpeech()) { _ in
+            model.voice.start(mode: .dictate, selection: "", settings: Settings(), session: LivePreviewSpeech()) { _, _ in
                 TextResult(text: "Wednesday at two.\n\n- Bring notes\n- Book the room")
             }
         }
@@ -103,7 +167,7 @@ import SpeakWayCore
                 model.delivery = model.voice.liveDictationStatus == .finished ? "Preview · Live text updated in TextEdit" : "Preview · Live typing stopped; text left unchanged"
             }
         }
-        model.voice.start(mode: .dictate, selection: "", settings: settings, session: LivePreviewSpeech(), liveTarget: liveTarget) { _ in
+        model.voice.start(mode: .dictate, selection: "", settings: settings, session: LivePreviewSpeech(), liveTarget: liveTarget) { _, _ in
             TextResult(text: "Wednesday at two.\n\n- Bring notes\n- Book the room")
         }
     }
@@ -128,13 +192,16 @@ import SpeakWayCore
 
     @MainActor private final class PreviewSpeech: SpeechSession {
         let preparing: Bool
-        init(preparing: Bool) { self.preparing = preparing }
+        let bilingual: Bool
+        init(preparing: Bool, bilingual: Bool) { self.preparing = preparing; self.bilingual = bilingual }
         func start(onText: @escaping (String) -> Void, onLevel: @escaping (Float) -> Void, onFailure: @escaping (Error) -> Void) async throws {
             if preparing { try await Task.sleep(for: .seconds(300)) }
             onText("Preview: book the small room for Tuesday. Oh wait, that’s incorrect. I meant the large room on Wednesday at two. Make these bullet points: review the design, confirm the next steps. Number one, send the draft to Alice, sorry Bob. Number two, book the room.")
             onLevel(0.45)
         }
-        func finish() async throws -> String { "Preview: the small room Tuesday… oh wait, I meant the large room Wednesday at two. Send it to Alice, sorry, Bob. Make the actions a list." }
+        func finish() async throws -> String {
+            bilingual ? "내일 meeting은 세 시, 아니 두 시예요. 디자인을 검토해 주세요. Send the draft to Alice, sorry, Bob." : "Preview: the small room Tuesday… oh wait, I meant the large room Wednesday at two. Send it to Alice, sorry, Bob. Make the actions a list."
+        }
         func cancel() {}
     }
 }

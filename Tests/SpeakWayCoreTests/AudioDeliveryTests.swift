@@ -53,3 +53,35 @@ import Testing
     do { try await disconnected.finish(); Issue.record("An offline recording must fail") } catch {}
     #expect(failures == 2)
 }
+
+@Test @MainActor func speechEventsHandleEarlySignalsCancellationAndTimeoutWithoutPolling() async throws {
+    let early = SpeechEvent()
+    early.resolve(.success(()))
+    try await early.wait(timeout: .seconds(1), message: "Unexpected timeout")
+
+    let completion = SpeechEvent()
+    let waiting = Task { try await completion.wait(timeout: .seconds(1), message: "Unexpected timeout") }
+    await Task.yield()
+    completion.resolve(.success(()))
+    completion.resolve(.failure(SpeakWayError.message("Late failure")))
+    try await waiting.value
+
+    let cancelled = SpeechEvent()
+    let cancellation = Task { try await cancelled.wait(timeout: .seconds(30), message: "Unexpected timeout") }
+    await Task.yield(); cancellation.cancel()
+    do { try await cancellation.value; Issue.record("Cancellation must wake the waiting task") }
+    catch { #expect(error is CancellationError) }
+    cancelled.resolve(.success(()))
+
+    let timeout = SpeechEvent()
+    do { try await timeout.wait(timeout: .milliseconds(5), message: "Timed out"); Issue.record("Missing event must time out") }
+    catch { #expect(error.localizedDescription == "Timed out") }
+    timeout.resolve(.success(()))
+
+    let failed = SpeechEvent()
+    let failure = Task { try await failed.wait(timeout: .seconds(30), message: "Unexpected timeout") }
+    await Task.yield()
+    failed.resolve(.failure(SpeakWayError.message("Socket disconnected")))
+    do { try await failure.value; Issue.record("Failure must wake the waiting task") }
+    catch { #expect(error.localizedDescription == "Socket disconnected") }
+}

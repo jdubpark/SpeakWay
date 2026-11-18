@@ -6,19 +6,35 @@ import SpeakWayCore
     let voice = VoiceController()
     let textAccess = TextAccess()
     let shortcuts = FnKeyMonitor()
+    let usage: UsageStore
     @Published var mode: VoiceMode = .dictate
     @Published var settings: Settings
     @Published var showingSettings = false
     @Published var showingHistory = false
+    @Published var showingUsage = false
     @Published var selectedText = ""
     @Published var selectionApp = ""
     @Published var delivery = ""
     @Published var shortcutReady = false
+    @Published var systemFnActionSuppressed = false
     @Published var accessibilityReady = false
     @Published var savedKeys: Set<CredentialProvider> = []
     @Published var historyStatus = ""
     @Published var historyRevision = 0
+    @Published private(set) var voiceSamples = VoiceSamples()
+    @Published private(set) var voiceSampleError = ""
+    @Published private(set) var voiceEnrollmentBusy = false
+    @Published private(set) var voiceEnrollmentListening = false
+    @Published private(set) var voiceEnrollmentLevel: Float = 0
+    @Published private(set) var voiceEnrollmentKind: VoiceSampleKind?
+    @Published private(set) var voiceSamplesUnreadable = false
     @Published private(set) var terminalDeliveryPending = false
+    @Published private(set) var resultPresentation: ResultPresentation = .expanded
+    var popoverLayout: PopoverLayout {
+        PopoverLayout(phase: voice.phase, mode: voice.mode, completion: settings.dictationCompletion,
+                      hasPreview: !voice.previewText.isEmpty, presentation: resultPresentation,
+                      choosingContinuation: choosingContinuation)
+    }
     @Published var editingResult = false
     @Published var resultDraft = ""
     @Published var editError = ""
@@ -37,8 +53,25 @@ import SpeakWayCore
     private var keys: [CredentialProvider: String] = [:]
     private var permissionTimer: Timer?
     private var notificationTokens: [NSObjectProtocol] = []
+    private var voiceProfileStore: VoiceProfileStore?
+    private var voiceEnrollment: VoiceEnrollment?
+    private var voiceEnrollmentTask: Task<Void, Never>?
+    private var voiceEnrollmentGeneration = UUID()
+
+    var microphoneUnavailableInPreview: Bool {
+        #if DEBUG
+        return OverlayPreview.isEnabled
+        #else
+        return false
+        #endif
+    }
 
     init() {
+        #if DEBUG
+        usage = UsageStore(directory: OverlayPreview.isEnabled ? nil : UsageStore.directory)
+        #else
+        usage = UsageStore()
+        #endif
         if let data = UserDefaults.standard.data(forKey: "settings"), let stored = try? JSONDecoder().decode(Settings.self, from: data) { settings = stored }
         else { settings = Settings() }
         listeningObserver = voice.$phase.sink { [weak self] phase in
@@ -51,16 +84,32 @@ import SpeakWayCore
                 archiveCurrentTurn(result: nil, error: voice.error)
             }
         }
+        voice.didFinish = { [weak self] mode, output in self?.finishTurn(mode: mode, output: output) }
         #if DEBUG
         // Native UI previews use synthetic speech and never load keys, start an
         // event tap, write preferences, or request microphone access.
         if OverlayPreview.isEnabled { return }
         #endif
-        let key = Keychain.read(.openAI)
-        if !key.isEmpty { keys[.openAI] = key; savedKeys.insert(.openAI) }
+        let profileStore = VoiceProfileStore()
+        voiceProfileStore = profileStore
+        do {
+            voiceSamples = try profileStore.load()
+            if settings.onlyMyVoice, voiceSamples.isEmpty {
+                voiceSampleError = "Only my voice is on, but no sample is saved. Record a new sample in Settings before recording."
+            }
+        } catch {
+            // Keep the protected setting enabled and fail closed when the profile
+            // is missing or damaged. A replacement can be recorded in Settings.
+            voiceSampleError = error.localizedDescription
+            voiceSamplesUnreadable = true
+        }
+        for provider in [CredentialProvider.openAI, .deepSeek] {
+            let key = Keychain.read(provider)
+            if !key.isEmpty { keys[provider] = key; savedKeys.insert(provider) }
+        }
         saveSettings()
         shortcuts.isRecording = { [weak voice] in voice?.phase == .listening }
-        shortcuts.isBusy = { [weak voice] in voice?.busy == true }
+        shortcuts.isBusy = { [weak self] in self?.voice.busy == true || self?.voiceEnrollmentBusy == true }
         shortcuts.onAction = { [weak self] action in
             guard let self else { return }
             switch action {
@@ -69,34 +118,6 @@ import SpeakWayCore
             case .finish: voice.finish()
             case .cancel: dismissPopover()
             }
-        }
-        voice.didFinish = { [weak self] mode, output in
-            guard let self else { return }
-            let shouldInsert = mode == .dictate && settings.autoInsert
-            let isLive = voice.liveDictationStatus != .off
-            delivery = isLive ? liveDelivery : shouldInsert ? "Ready to insert" : mode == .dictate ? "Ready to copy · Auto-insert is off" : "Only shown here · Copy when you need it"
-            showOverlay?()
-            // Publish the corrected result first. Delivery takes the next main-actor
-            // turn; archival only enqueues background work and cannot gate it.
-            let id = turnID
-            deliveryTask = Task { [weak self] in
-                await Task.yield()
-                guard let self, !Task.isCancelled, turnID == id, voice.phase == .ready else { return }
-                if isLive {
-                    voice.completeLiveDictation()
-                    delivery = liveDelivery
-                } else if shouldInsert {
-                    let outcome = target.map { self.textAccess.insert(RichTextDocument(output.text), into: $0) } ?? .unavailable
-                    let appName = target?.app.localizedName ?? "your app"
-                    switch outcome {
-                    case .inserted: delivery = "Inserted into \(appName)"
-                    case .pasteRequested: delivery = "Paste sent to \(appName). Copy if it didn’t appear."
-                    case .terminalSent: delivery = "Sent to cmux as one line. Copy keeps line breaks and formatting."
-                    case .unavailable: delivery = "Not inserted. The original text field is unavailable or changed."
-                    }
-                }
-            }
-            archiveCurrentTurn(result: output)
         }
         refreshPermissions()
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -109,7 +130,60 @@ import SpeakWayCore
         }
     }
 
+    private func finishTurn(mode: VoiceMode, output: TextResult) {
+        let shouldInsert = mode == .dictate && settings.autoInsert
+        resultPresentation = ResultPresentation(mode: mode, completion: settings.dictationCompletion)
+        let isLive = voice.liveDictationStatus != .off
+        delivery = isLive ? liveDelivery : shouldInsert ? "Ready to insert" : mode == .dictate ? "Ready to copy" : "Only shown here · Copy when you need it"
+        showOverlay?()
+        // Publish the corrected result first. Delivery takes the next main-actor
+        // turn; archival only enqueues background work and cannot gate it.
+        let id = turnID
+        deliveryTask = Task { [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled, turnID == id, voice.phase == .ready else { return }
+            var delivered = false
+            if isLive {
+                voice.completeLiveDictation()
+                delivered = voice.liveDictationStatus == .finished
+                delivery = liveDelivery
+            } else if shouldInsert {
+                let outcome = target.map { self.textAccess.insert(RichTextDocument(output.text), into: $0) } ?? .unavailable
+                delivered = outcome != .unavailable
+                let appName = target?.app.localizedName ?? "your app"
+                switch outcome {
+                case .inserted: delivery = "Inserted into \(appName)"
+                case .pasteRequested: delivery = "Paste sent to \(appName). Copy if it didn’t appear."
+                case .terminalSent: delivery = "Sent to cmux as one line. Copy keeps line breaks and formatting."
+                case .unavailable: delivery = "Not inserted. The original text field is unavailable or changed."
+                }
+            }
+            resultPresentation.completeDelivery(succeeded: delivered)
+            showOverlay?()
+        }
+        archiveCurrentTurn(result: output)
+    }
+
+    func expandResult() {
+        resultPresentation = .expanded
+        showOverlay?()
+    }
+
+    #if DEBUG
+    func prepareDictationPreview(target: TextAccess.Target?, completion: DictationCompletion) {
+        cancel()
+        self.target = target
+        mode = .dictate
+        settings.dictationCompletion = completion
+        settings.liveDictation = false
+        voice.didFinish = { [weak self] mode, output in self?.finishTurn(mode: mode, output: output) }
+    }
+    #endif
+
     func saveSettings() {
+        #if DEBUG
+        if OverlayPreview.isEnabled { return }
+        #endif
         if let data = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(data, forKey: "settings") }
     }
     func saveKey(_ value: String, for provider: CredentialProvider) throws {
@@ -121,7 +195,19 @@ import SpeakWayCore
     func refreshPermissions() {
         accessibilityReady = TextAccess.trusted
         if accessibilityReady { shortcuts.start() }
+        else { shortcuts.stop() }
         shortcutReady = shortcuts.connected
+        systemFnActionSuppressed = shortcuts.suppressesSystemAction
+    }
+
+    func shutDown() {
+        #if DEBUG
+        if OverlayPreview.isEnabled { cancel(); return }
+        #endif
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        shortcuts.stop()
+        cancel()
     }
     func requestPermissions() {
         TextAccess.requestPermission()
@@ -129,11 +215,39 @@ import SpeakWayCore
         refreshPermissions()
     }
     func toggle() {
+        if voiceEnrollmentBusy {
+            delivery = "Cancel voice sample recording before starting a dictation."
+            return
+        }
         if voice.phase == .listening { voice.finish() }
         else if !voice.busy { start() }
     }
     func start() {
         guard !voice.busy else { return }
+        guard !voiceEnrollmentBusy else {
+            delivery = "Cancel voice sample recording before starting a dictation."
+            return
+        }
+        guard !microphoneUnavailableInPreview else { return }
+        let snapshot = settings
+        let personalReference: VoiceProfile?
+        if snapshot.onlyMyVoice {
+            do {
+                guard let reference = try voiceSamples.reference(for: snapshot.locale) else {
+                    voice.reject(voiceSampleError.isEmpty
+                        ? "Record a voice sample in Settings before using Only my voice."
+                        : voiceSampleError)
+                    showOverlay?(); return
+                }
+                personalReference = reference
+            } catch {
+                voice.reject(error.localizedDescription)
+                showOverlay?(); return
+            }
+        } else {
+            personalReference = nil
+        }
+        resultPresentation = .expanded
         editingResult = false; editError = ""; historyEntryID = nil
         deliveryTask?.cancel(); turnID = UUID()
         recordingArchive?.discard(); recordingArchive = nil
@@ -146,20 +260,131 @@ import SpeakWayCore
             voice.reject("Add your OpenAI API key in Settings to start recording.")
             showOverlay?(); return
         }
-        prepareForCapture?()
-        let snapshot = settings
         let key = keys[.openAI] ?? ""
+        let fallbackKey = keys[.deepSeek] ?? ""
+        if snapshot.onlyMyVoice && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            voice.reject("Add your OpenAI API key in Settings to use Only my voice.")
+            showOverlay?(); return
+        }
+        prepareForCapture?()
         recordingArchive = snapshot.saveHistory ? RecordingArchive() : nil
         historyEntryID = recordingArchive?.id
-        let speech = LiveSpeech(key: key, settings: snapshot, archive: recordingArchive)
+        let speech: any SpeechSession
+        if snapshot.onlyMyVoice {
+            guard let profile = personalReference else {
+                voice.reject("Record a voice sample in Settings before using Only my voice.")
+                showOverlay?(); return
+            }
+            speech = PersonalSpeech(key: key, settings: snapshot, profile: profile, archive: recordingArchive,
+                                    usage: SpeechUsageMeter(store: usage, mode: mode, model: SpeakerTranscription.model))
+        } else {
+            speech = LiveSpeech(key: key, settings: snapshot, archive: recordingArchive,
+                                usage: SpeechUsageMeter(store: usage, mode: mode, model: snapshot.transcriptionModel))
+        }
         let liveTarget = mode == .dictate && snapshot.autoInsert && snapshot.liveDictation
             ? target.flatMap { textAccess.liveTarget(for: $0) } : nil
         var captureSettings = snapshot
         if terminalDeliveryPending { captureSettings.liveDictation = false }
-        voice.start(mode: mode, selection: selectedText, preContext: pendingContext.preContext, settings: captureSettings, session: speech, liveTarget: liveTarget) { request in
-            try await TextProcessor.run(request, settings: snapshot, key: key)
+        let usage = usage
+        voice.start(mode: mode, selection: selectedText, preContext: pendingContext.preContext, settings: captureSettings, session: speech, liveTarget: liveTarget) { request, update in
+            try await TextProcessor.run(request, settings: snapshot, key: key, fallbackKey: fallbackKey, usage: usage,
+                                        onPreview: { update(.preview($0)) }, onFallback: { update(.fallback(provider: $0)) })
         }
         showOverlay?()
+    }
+
+    func recordVoiceSample(kind: VoiceSampleKind) {
+        guard !voice.busy, !voiceEnrollmentBusy, !microphoneUnavailableInPreview,
+              let profileStore = voiceProfileStore else { return }
+        let id = UUID()
+        let sampleKind = kind
+        voiceEnrollmentGeneration = id
+        let enrollment = VoiceEnrollment()
+        voiceEnrollment = enrollment
+        voiceEnrollmentBusy = true
+        voiceEnrollmentListening = false
+        voiceEnrollmentLevel = 0
+        voiceEnrollmentKind = sampleKind
+        voiceSampleError = ""
+        voiceEnrollmentTask = Task { [weak self] in
+            do {
+                let profile = try await enrollment.record(onLevel: { [weak self] level in
+                    Task { @MainActor [weak self] in
+                        guard let self, voiceEnrollmentGeneration == id, voiceEnrollmentBusy else { return }
+                        voiceEnrollmentListening = true
+                        voiceEnrollmentLevel = level
+                    }
+                })
+                guard let self, voiceEnrollmentGeneration == id, voiceEnrollmentBusy else { return }
+                var updatedSamples = voiceSamples
+                updatedSamples[sampleKind] = profile
+                try profileStore.save(updatedSamples)
+                voiceSamples = updatedSamples
+                voiceSamplesUnreadable = false
+                settings.onlyMyVoice = true
+                voiceSampleError = ""
+                saveSettings()
+                completeVoiceEnrollment(id: id)
+            } catch {
+                guard let self, voiceEnrollmentGeneration == id else { return }
+                if !(error is CancellationError) { voiceSampleError = error.localizedDescription }
+                completeVoiceEnrollment(id: id)
+            }
+        }
+    }
+
+    func cancelVoiceEnrollment() {
+        guard voiceEnrollmentBusy || voiceEnrollment != nil else { return }
+        voiceEnrollmentGeneration = UUID()
+        voiceEnrollmentTask?.cancel()
+        voiceEnrollment?.cancel()
+        voiceEnrollmentTask = nil
+        voiceEnrollment = nil
+        voiceEnrollmentBusy = false
+        voiceEnrollmentListening = false
+        voiceEnrollmentLevel = 0
+        voiceEnrollmentKind = nil
+    }
+
+    func deleteVoiceSample(kind: VoiceSampleKind) {
+        guard !voice.busy, !voiceEnrollmentBusy, let profileStore = voiceProfileStore else { return }
+        do {
+            var updatedSamples = voiceSamples
+            updatedSamples[kind] = nil
+            try profileStore.save(updatedSamples)
+            voiceSamples = updatedSamples
+            voiceSamplesUnreadable = false
+            voiceSampleError = ""
+            if updatedSamples.isEmpty { settings.onlyMyVoice = false }
+            saveSettings()
+        } catch {
+            voiceSampleError = error.localizedDescription
+        }
+    }
+
+    func deleteUnusableVoiceSamples() {
+        guard !voice.busy, !voiceEnrollmentBusy, !microphoneUnavailableInPreview,
+              let profileStore = voiceProfileStore, voiceSamplesUnreadable else { return }
+        do {
+            try profileStore.delete()
+            voiceSamples = VoiceSamples()
+            voiceSamplesUnreadable = false
+            voiceSampleError = ""
+            settings.onlyMyVoice = false
+            saveSettings()
+        } catch {
+            voiceSampleError = error.localizedDescription
+        }
+    }
+
+    private func completeVoiceEnrollment(id: UUID) {
+        guard voiceEnrollmentGeneration == id else { return }
+        voiceEnrollmentTask = nil
+        voiceEnrollment = nil
+        voiceEnrollmentBusy = false
+        voiceEnrollmentListening = false
+        voiceEnrollmentLevel = 0
+        voiceEnrollmentKind = nil
     }
     func useClipboard() {
         guard !voice.busy else { return }
@@ -176,7 +401,7 @@ import SpeakWayCore
         do {
             try pendingContext.useTranscription(useRaw ? voice.transcript : result.text)
             selectedText = ""; selectionApp = ""; delivery = ""
-            showOverlay?()
+            expandResult()
         } catch { delivery = error.localizedDescription }
     }
     func useSelection() {
@@ -194,17 +419,24 @@ import SpeakWayCore
     }
     func openSettings() {
         guard !voice.busy else { return }
-        showingHistory = false; showingSettings = true; showWindow?()
+        showingUsage = false; showingHistory = false; showingSettings = true; showWindow?()
     }
     func openHistory() {
         guard !voice.busy else { return }
-        showingSettings = false; showingHistory = true; showWindow?()
+        showingUsage = false; showingSettings = false; showingHistory = true; showWindow?()
+    }
+    func openUsage() {
+        guard !voice.busy else { return }
+        showingHistory = false; showingSettings = false; showingUsage = true; showWindow?()
     }
     func dismissPopover() {
+        if voiceEnrollmentBusy { cancelVoiceEnrollment(); return }
         if editingResult { cancelResultEditing(); return }
-        if voice.busy { cancel() } else { hideOverlay?() }
+        if voice.busy { cancel() } else { resultPresentation = .dismissed; hideOverlay?() }
     }
     func cancel() {
+        cancelVoiceEnrollment()
+        resultPresentation = .expanded
         editingResult = false; editError = ""; historyEntryID = nil
         deliveryTask?.cancel(); turnID = UUID()
         voice.cancel(); pendingContext = PendingContext(); selectedText = ""; selectionApp = ""
@@ -221,6 +453,7 @@ import SpeakWayCore
         guard voice.phase == .ready, voice.mode == .dictate, let result = voice.result else { return }
         deliveryTask?.cancel()
         resultDraft = result.text; editError = ""; editingResult = true
+        resultPresentation = .expanded
         focusResultEditor?()
     }
 

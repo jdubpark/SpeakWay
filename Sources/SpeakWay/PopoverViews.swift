@@ -7,17 +7,52 @@ struct OverlayView: View {
 
     var body: some View {
         Group {
-            if voice.busy { captureBar }
+            if voice.phase == .processing && model.popoverLayout == .result(voice.mode) { streamingPanel }
+            else if voice.busy { captureBar }
             else if model.choosingContinuation { ScrollView { launcher } }
+            else if voice.result != nil && model.resultPresentation.isCompact { compactResult }
             else if let result = voice.result { resultPanel(result) }
             else if let error = voice.error { errorPanel(error) }
             else { launcher }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: voice.busy ? 22 : 16))
+        .clipShape(RoundedRectangle(cornerRadius: model.popoverLayout == .capture ? 22 : 16))
         .tint(speakBlue)
         .onExitCommand { model.dismissPopover() }
+    }
+
+    private var streamingPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            captureBar.frame(height: 68)
+            Divider()
+            StreamingTextView(text: voice.previewText)
+        }
+        .accessibilityIdentifier("streamingResult")
+    }
+
+    private var compactResult: some View {
+        HStack(spacing: 4) {
+            Button { model.expandResult() } label: {
+                Group {
+                    if model.resultPresentation == .delivering {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "text.bubble.fill")
+                            .font(.system(size: 16)).foregroundStyle(speakBlue)
+                    }
+                }.frame(width: 36, height: 32).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("\(model.delivery)\nClick to review corrected text and raw transcription.")
+            .accessibilityLabel("Show transcription")
+            .accessibilityValue(model.delivery)
+            .accessibilityIdentifier("expandTranscription")
+            dismissButton
+        }
+        .padding(.horizontal, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Dictation result")
     }
 
     private var captureBar: some View {
@@ -38,7 +73,7 @@ struct OverlayView: View {
                         .foregroundStyle(.white).frame(width: 30, height: 30)
                         .background(actionBlue, in: Circle())
                 }
-                .buttonStyle(.plain).help("Finish recording (fn)")
+                .buttonStyle(.plain).help("Finish recording (fn or right Option)")
                 .accessibilityLabel("Finish recording").accessibilityIdentifier("finishRecording")
             }
             dismissButton
@@ -46,14 +81,20 @@ struct OverlayView: View {
         .padding(.horizontal, 16)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(voice.mode.title): \(captureTitle)")
-        .help(voice.phase == .listening ? "Audio streams to OpenAI. Press fn to finish or Escape to cancel." : captureDetail)
+        .help(voice.phase == .listening
+              ? model.settings.onlyMyVoice
+                ? "Audio stays on this Mac until you finish. Then the recording and your sample go to OpenAI for matching. Press fn or the right Option key to finish, or Escape to cancel."
+                : "Audio streams to OpenAI. Press fn or the right Option key to finish, or Escape to cancel."
+              : captureDetail)
     }
 
     private var captureTitle: String {
         switch voice.phase {
         case .preparing: return "Getting ready…"
         case .listening: return "Listening"
-        default: return voice.mode == .translate ? "Translating…" : voice.mode == .ask ? "Finding an answer…" : "Polishing your words…"
+        default:
+            if let provider = voice.fallbackProvider { return "Switching to \(provider)…" }
+            return voice.mode == .translate ? "Translating…" : voice.mode == .ask ? "Finding an answer…" : "Polishing your words…"
         }
     }
 
@@ -62,13 +103,19 @@ struct OverlayView: View {
         case .preparing: return "Starting microphone"
         case .listening:
             if model.terminalDeliveryPending { return "cmux · final text" }
+            if model.settings.onlyMyVoice { return "Only my voice · fn or right ⌥" }
             switch voice.liveDictationStatus {
-            case .typing: return voice.preContext.isEmpty ? "Live typing · fn to finish" : "Live typing · with context"
+            case .typing: return voice.preContext.isEmpty ? "Live typing · fn or right ⌥" : "Live typing · with context"
             case .paused: return "Typing stopped"
             case .unavailable: return "Copy after recording"
-            default: return voice.preContext.isEmpty ? "\(voice.mode.title) · fn to finish" : "With context · fn to finish"
+            default:
+                return voice.preContext.isEmpty ? "\(voice.mode.title) · fn or right ⌥" : "With context · fn or right ⌥"
             }
-        default: return "Microphone off · esc to cancel"
+        default:
+            if voice.fallbackProvider != nil {
+                return "OpenAI unavailable · " + (voice.mode == .translate ? "translating" : voice.mode == .ask ? "finding an answer" : "cleaning up your words")
+            }
+            return "Microphone off · esc to cancel"
         }
     }
 
@@ -156,6 +203,12 @@ struct OverlayView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     ResultContentView(result: result, mode: voice.mode)
+                    if let note = result.note {
+                        Label(note, systemImage: "arrow.triangle.branch")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("fallbackNote")
+                    }
                     if !voice.transcript.isEmpty {
                         DisclosureGroup("Raw transcription") {
                             VStack(alignment: .leading, spacing: 10) {
@@ -296,5 +349,20 @@ private struct PopoverRowStyle: ButtonStyle {
                 .background(Color.primary.opacity(configuration.isPressed ? 0.10 : hovered ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 8))
                 .onHover { hovered = $0 }
         }
+    }
+}
+
+/// Plain text avoids reparsing unfinished Markdown and loading source previews.
+struct StreamingTextView: View {
+    let text: String
+    var body: some View {
+        ScrollView {
+            Text(verbatim: text)
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityLabel("Result in progress")
     }
 }

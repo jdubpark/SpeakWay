@@ -8,11 +8,63 @@ import Testing
                          CGRect(x: -1920, y: -300, width: 1920, height: 1080),
                          CGRect(x: 20, y: 0, width: 400, height: 350)] {
         let capture = PopoverLayout.capture.frame(in: visibleFrame)
+        let compact = PopoverLayout.compactResult.frame(in: visibleFrame)
+        #expect(compact.midX == capture.midX && compact.minY == capture.minY)
+        #expect(visibleFrame.contains(compact))
+        #expect(compact.width < capture.width && compact.height < capture.height)
         for layout in [PopoverLayout.launcher, .continuation, .result(.dictate), .result(.translate), .result(.ask), .failure] {
             let result = layout.frame(in: visibleFrame)
             #expect(result.midX == capture.midX && result.minY == capture.minY)
             #expect(visibleFrame.contains(result))
             #expect(result.height > capture.height)
+        }
+    }
+}
+
+@Test func processingPreviewRespectsDictationCompletion() {
+    for (mode, completion, previewLayout) in [
+        (VoiceMode.dictate, DictationCompletion.directPaste, PopoverLayout.capture),
+        (.dictate, .popover, .result(.dictate)),
+        (.ask, .directPaste, .result(.ask)),
+        (.translate, .directPaste, .result(.translate))
+    ] {
+        for phase in [VoiceController.Phase.preparing, .listening, .processing] {
+            for hasPreview in [false, true] {
+                let layout = PopoverLayout(phase: phase, mode: mode, completion: completion,
+                                           hasPreview: hasPreview, presentation: .expanded)
+                #expect(layout == (phase == .processing && hasPreview ? previewLayout : .capture))
+            }
+        }
+    }
+}
+
+@Test func directPasteStaysCompactOnlyWhenDeliverySucceeds() {
+    for succeeded in [true, false] {
+        var presentation = ResultPresentation(mode: .dictate, completion: .directPaste)
+        #expect(presentation.isCompact)
+        #expect(PopoverLayout(phase: .ready, mode: .dictate, completion: .directPaste,
+                             hasPreview: false, presentation: presentation) == .compactResult)
+        presentation.completeDelivery(succeeded: succeeded)
+        #expect(presentation == (succeeded ? .compact : .expanded))
+        #expect(PopoverLayout(phase: .ready, mode: .dictate, completion: .directPaste,
+                             hasPreview: false, presentation: presentation) == (succeeded ? .compactResult : .result(.dictate)))
+    }
+    for (mode, completion) in [(VoiceMode.dictate, DictationCompletion.popover),
+                               (.ask, .directPaste), (.translate, .directPaste)] {
+        var presentation = ResultPresentation(mode: mode, completion: completion)
+        #expect(presentation == .expanded)
+        presentation.completeDelivery(succeeded: true)
+        #expect(presentation == .expanded)
+    }
+}
+
+@Test func pendingDeliveryCannotUndoExpansionOrDismissal() {
+    for userChoice in [ResultPresentation.expanded, .dismissed] {
+        for succeeded in [true, false] {
+            var presentation = ResultPresentation(mode: .dictate, completion: .directPaste)
+            presentation = userChoice
+            presentation.completeDelivery(succeeded: succeeded)
+            #expect(presentation == userChoice)
         }
     }
 }

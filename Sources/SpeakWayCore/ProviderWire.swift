@@ -22,7 +22,7 @@ public enum ProviderWire {
     }
     public static func responseBody(request: TextRequest, model: String) -> [String: Any] {
         var body: [String: Any] = ["model": model, "instructions": request.instructions,
-                                  "input": request.input, "store": false, "max_output_tokens": 4096]
+                                  "input": request.input, "store": false, "max_output_tokens": 4096, "stream": true]
         // Luna defaults to medium reasoning, which delays routine dictation cleanup.
         // Scope this to supported models so editable model names remain compatible.
         if request.mode == .dictate,
@@ -40,7 +40,11 @@ public enum ProviderWire {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw SpeakWayError.message("OpenAI returned an unreadable response.")
         }
-        guard object["status"] as? String == "completed" else {
+        let status = object["status"] as? String
+        if status == "failed" {
+            throw openAIFailure(code: (object["error"] as? [String: Any])?["code"] as? String, context: "OpenAI could not finish this response.")
+        }
+        guard status == "completed" else {
             throw SpeakWayError.message("The model did not finish its response. Your transcript is still available; try a shorter request.")
         }
         var texts: [String] = []; var sources: [SourceLink] = []
@@ -61,12 +65,51 @@ public enum ProviderWire {
         return TextResult(text: texts.joined(separator: "\n\n"), sources: sources)
     }
 
+    /// Error codes that describe this request or account rather than OpenAI's availability.
+    /// They are reported to the user instead of being retried on the fallback provider.
+    static let nonRetryableOpenAICodes: Set<String> = ["invalid_prompt", "invalid_request_error", "invalid_api_key", "model_not_found", "content_filter", "unsupported_value", "unsupported_parameter"]
+
+    public static func openAIFailure(code: String?, context: String) -> SpeakWayError {
+        if let code, nonRetryableOpenAICodes.contains(code) {
+            return .message("\(context) OpenAI rejected the request (\(code)). Your transcript is still available.")
+        }
+        let detail = code.map { " (\($0))" } ?? ""
+        return .providerUnavailable("\(context)\(detail) Your transcript is still available; try again.")
+    }
+
+    /// OpenAI-compatible chat completion for the DeepSeek fallback. Thinking is on by default
+    /// there and would add seconds before the first token, so it is disabled explicitly.
+    public static func deepSeekBody(request: TextRequest, model: String) -> [String: Any] {
+        ["model": model, "stream": false, "max_tokens": 4096, "thinking": ["type": "disabled"],
+         "messages": [["role": "system", "content": request.instructions], ["role": "user", "content": request.input]]]
+    }
+
+    public static func decodeDeepSeek(_ data: Data) throws -> TextResult {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choice = (object["choices"] as? [[String: Any]])?.first else {
+            throw SpeakWayError.providerUnavailable("DeepSeek returned an unreadable response.")
+        }
+        guard choice["finish_reason"] as? String == "stop" else {
+            throw SpeakWayError.message("DeepSeek did not finish its response. Try a shorter request.")
+        }
+        guard let message = choice["message"] as? [String: Any], let text = message["content"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SpeakWayError.message("DeepSeek returned no text.")
+        }
+        return TextResult(text: text)
+    }
+
     public static func transcriptionConfiguration(model: String, locale: String) -> [String: Any] {
         var transcription: [String: Any] = ["model": model]
+        let languages = locale == "ko-en" ? ["ko", "en"] : locale == "auto" ? [] : [String(locale.prefix(2))]
+        if model == "gpt-live-transcribe" || model == "gpt-transcribe" {
+            if !languages.isEmpty { transcription["languages"] = languages }
+        } else if languages.count == 1 {
+            transcription["language"] = languages[0]
+        } // Older speech models auto-detect when more than one language is expected.
         if model == "gpt-live-transcribe" {
-            transcription["languages"] = [String(locale.prefix(2))]
             transcription["delay"] = "low"
-        } else { transcription["language"] = String(locale.prefix(2)) }
+        }
         return ["type": "session.update", "session": ["type": "transcription", "audio": ["input": [
             "format": ["type": "audio/pcm", "rate": 24000], "transcription": transcription, "turn_detection": NSNull()
         ]]]]
@@ -96,7 +139,9 @@ public struct RealtimeTranscript {
     public private(set) var text = ""
     public private(set) var committedID: String?
     public private(set) var completed = false
+    public private(set) var audioSeconds: Double?
     private var finals: [String: String] = [:]
+    private var durations: [String: Double] = [:]
     private var deltas: [String: String] = [:]
     public init() {}
     public mutating func consume(_ event: [String: Any]) throws {
@@ -112,8 +157,14 @@ public struct RealtimeTranscript {
                 if committedID == nil || committedID == id { text = deltas[id] ?? "" }
             } else if type == "conversation.item.input_audio_transcription.completed" {
                 finals[id] = event["transcript"] as? String ?? ""
+                if let usage = event["usage"] as? [String: Any], usage["type"] as? String == "duration",
+                   let seconds = usage["seconds"] as? Double, seconds.isFinite, seconds >= 0 {
+                    durations[id] = seconds
+                }
             }
         }
-        if let id = committedID, let final = finals[id] { text = final; completed = true }
+        if let id = committedID, let final = finals[id] {
+            text = final; completed = true; audioSeconds = durations[id]
+        }
     }
 }

@@ -14,11 +14,15 @@ Press a button, speak, and press again to process the recording. Dictate polishe
 
 - Use OpenAI only for now, for both speech and text processing. This supersedes the initial hybrid-provider exploration.
 - Use `gpt-6-luna` for cleanup, answers, and translation.
+- Support Korean and English in the same recording, preserving Hangul and English during dictation cleanup. Default to both languages.
+- Offer reference-based voice matching to keep the user’s words when background noise, other people, or video playback reach the microphone. Enrollment must be explicit; unmatched and overlapping speaker segments must never fall back to the whole transcript.
+- Track this app's API usage and estimated USD cost locally, with speech, text, and web-search breakdowns. Retain usage when history is off and flag unknown costs.
 - Apply the supplied No AI Slop and Simplified Technical English rules to Ask answers only, not intelligent transcription.
 - Allow web search only in Ask when the question requires current or external information. The user can disable search.
 - Remove filler words and repetitions, and respect spoken corrections.
 - Let users continue from a completed transcription as background for the next dictation, question, or translation.
 - Offer optional live typing for Dictate only. Revisions and deletion may affect only text inserted by the current dictation, preserving existing content.
+- Show text previews as the response streams; only validated complete responses may be delivered or saved as results.
 - Start capturing without waiting for the cloud connection. Let users edit completed and saved dictations.
 - In cmux, automatically insert the final corrected text when dictation finishes, as explicitly chosen by the user.
 - Work across Mac apps, subject to their accessibility support.
@@ -29,13 +33,14 @@ Press a button, speak, and press again to process the recording. Dictate polishe
 These choices define the first runnable version:
 
 - Swift and SwiftUI with AppKit integration; macOS 26 or later.
-- Fn starts Dictate; Fn + Shift starts Translate; Fn + Space starts Ask. Fn ends all three. These shortcuts were explicitly confirmed by the user. A menu bar button and on-screen button also toggle recording.
+- Fn starts Dictate; Fn + Shift starts Translate; Fn + Space starts Ask. Fn ends all three. A plain tap of the right Option key also starts Dictate, and a second plain tap sends. Holding that key with another key still types the character. The left Option key does not start Dictate. These shortcuts were explicitly confirmed by the user. A menu bar button and on-screen button also toggle recording.
+- While global shortcuts are connected, SpeakWay temporarily suppresses the native Globe-key action so Fn does not also switch languages, open emoji, or start macOS dictation. It restores the original setting on quit or permission loss and retains a recovery backup across an unexpected exit. Other shortcuts for switching input sources remain available.
 - OpenAI live transcription handles speech. OpenAI Responses handles cleanup, questions, and translation using the same API key.
 - Microphone startup and cloud session setup run concurrently. A bounded queue preserves early audio in order; cancellation and overflow end delivery without silent truncation.
 - Other providers and local processing are deferred. Settings offers OpenAI model controls and one key field; existing provider choices migrate to OpenAI. This update sets the requested text model and conditional search once, while preserving unrelated preferences.
 - Send finalizes speech and produces text. It never submits a chat message or email in another app.
 - AI answers and translations appear for review. Dictation inserts only when the original focus is unchanged.
-- A compact, fixed-position bottom-center popover is the primary interface during preparation, recording, and processing. Results expand upward at the same anchor. Settings, History, and the optional workspace use a secondary window.
+- A compact, fixed-position bottom-center popover is the primary interface during preparation, recording, and processing. Full results expand upward at the same anchor. After Dictate, Settings offers Show full popover without insertion or Paste directly with a small expandable indicator and adjacent dismiss button. Failed insertion opens the full result for copying. Expanding never inserts again; dismissing removes the indicator without deleting history. Ask and Translate always use the full result. Settings, History, and the optional workspace use a secondary window.
 - Corrected dictation leads the result popover and is the final content inserted. It applies contextual self-corrections and spoken formatting instructions; it summarizes only when explicitly requested. Raw transcription remains available separately.
 - Edit opens a focused native text editor with Save and Cancel. Saving updates the displayed result immediately and its history metadata asynchronously. Keep the original correction, raw transcript, and audio unchanged. Later edits require Copy for use in another app, without repeat automatic insertion. History also supports editing saved dictations.
 - Continue uses corrected dictation as explicit context; the raw disclosure offers the original speech instead. A preview and Clear action precede mode selection. Context replaces automatic selection for one recording, survives setup failures, and is consumed on listening. Dictate produces only the new text, Ask answers about the context, and Translate translates it. The prior transcription is a separate untrusted reference field, limited to 24,000 characters. Independent recordings do not inherit it.
@@ -47,4 +52,4 @@ These choices define the first runnable version:
 
 ## Status
 
-Version 0.1.0 runs the OpenAI path above. Settings shows OpenAI for speech and for text, with one key field. Local speech, Cartesia, Apple Intelligence, Ollama, and Thinking Machines remain in the source and are not offered in Settings.
+Version 0.1.0 runs the OpenAI path above. Settings shows OpenAI for speech and for text, with an OpenAI key field and an optional DeepSeek fallback key used only when OpenAI fails. Local speech, Cartesia, Apple Intelligence, Ollama, and Thinking Machines remain in the source and are not offered in Settings.

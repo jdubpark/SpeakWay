@@ -101,7 +101,7 @@ import Testing
     let field = EditableField(); let speech = ControlledSpeech(); speech.text = "Tuesday"
     let voice = VoiceController()
     voice.didFinish = { _, _ in voice.completeLiveDictation() }
-    voice.start(mode: .dictate, selection: "", settings: settings, session: speech, liveTarget: field) { _ in
+    voice.start(mode: .dictate, selection: "", settings: settings, session: speech, liveTarget: field) { _, _ in
         TextResult(text: "**Wednesday**\n\n- Bring notes\n- Book room")
     }
     try await eventually { field.text as String == "Before Tuesday| after" }
@@ -115,7 +115,7 @@ import Testing
     #expect(field.text as String == "Before Wednesday\n• Bring notes\n• Book room| after")
 
     let nextField = EditableField(); let nextSpeech = ControlledSpeech()
-    voice.start(mode: .dictate, selection: "", settings: settings, session: nextSpeech, liveTarget: nextField) { _ in TextResult(text: "Unused") }
+    voice.start(mode: .dictate, selection: "", settings: settings, session: nextSpeech, liveTarget: nextField) { _, _ in TextResult(text: "Unused") }
     try await eventually { nextField.writes > 0 }
     nextSpeech.onText?("queued"); voice.cancel(); nextSpeech.onText?("late")
     try await Task.sleep(for: .milliseconds(180))
@@ -124,11 +124,16 @@ import Testing
 }
 
 @Test @MainActor func onlyOptedInDictationCanWriteLive() async throws {
-    for (mode, enabled, autoInsert) in [(VoiceMode.ask, true, true), (.translate, true, true), (.dictate, false, true), (.dictate, true, false)] {
+    for (mode, enabled, autoInsert, onlyMyVoice) in [
+        (VoiceMode.ask, true, true, false), (.translate, true, true, false),
+        (.dictate, false, true, false), (.dictate, true, false, false),
+        (.dictate, true, true, true)
+    ] {
         var settings = Settings(); settings.liveDictation = enabled; settings.autoInsert = autoInsert
+        settings.onlyMyVoice = onlyMyVoice
         let field = EditableField(); let speech = ControlledSpeech(); let voice = VoiceController()
         voice.didFinish = { _, _ in voice.completeLiveDictation() }
-        voice.start(mode: mode, selection: "Reference", settings: settings, session: speech, liveTarget: field) { _ in TextResult(text: "Output") }
+        voice.start(mode: mode, selection: "Reference", settings: settings, session: speech, liveTarget: field) { _, _ in TextResult(text: "Output") }
         try await eventually { voice.phase == .listening }
         voice.finish(); try await eventually { voice.phase == .ready }
         #expect(voice.liveDictationStatus == .off && field.writes == 0)
@@ -136,7 +141,7 @@ import Testing
     }
     var settings = Settings(); settings.liveDictation = true
     let field = EditableField(selectionLength: 6); let voice = VoiceController(); let speech = ControlledSpeech()
-    voice.start(mode: .dictate, selection: "", settings: settings, session: speech, liveTarget: field) { _ in TextResult(text: "Final") }
+    voice.start(mode: .dictate, selection: "", settings: settings, session: speech, liveTarget: field) { _, _ in TextResult(text: "Final") }
     try await eventually { voice.phase == .listening }
     voice.finish(); try await eventually { voice.phase == .ready }; voice.completeLiveDictation()
     #expect(voice.liveDictationStatus == .unavailable && field.writes == 0)
@@ -157,4 +162,29 @@ import Testing
         #expect(TerminalDictation.insertionText(unsafe) == nil)
     }
     #expect(TerminalDictation.insertionText("\r\n\t ") == nil)
+}
+
+
+@Test func cmuxWindowFocusResolvesOnlyAnUnambiguousTerminal() {
+    struct Element: Equatable {
+        let id: Int
+        let kind: TerminalFocus.Kind
+    }
+    let window = Element(id: 0, kind: .container)
+    let sidebar = Element(id: 1, kind: .ignored)
+    let scroll = Element(id: 2, kind: .container)
+    let terminal = Element(id: 3, kind: .terminal)
+    let secondTerminal = Element(id: 4, kind: .terminal)
+    let searchField = Element(id: 5, kind: .otherInput)
+    func resolve(_ tree: [Int: [Element]]) -> Element? {
+        TerminalFocus.resolve(in: window, kind: { $0.kind }, children: { tree[$0.id] })
+    }
+    // cmux reports its window; the terminal is nested under a scroll area.
+    #expect(resolve([0: [sidebar, scroll], 2: [terminal]]) == terminal)
+    #expect(resolve([0: [scroll], 2: []]) == nil)
+    #expect(resolve([0: [scroll], 2: [terminal, secondTerminal]]) == nil)
+    #expect(resolve([0: [scroll, searchField], 2: [terminal]]) == nil)
+    // A failed child read or an oversized tree cannot prove uniqueness.
+    #expect(resolve([0: [terminal, scroll]]) == nil)
+    #expect(resolve([0: [terminal] + (10...80).map { Element(id: $0, kind: .ignored) }]) == nil)
 }

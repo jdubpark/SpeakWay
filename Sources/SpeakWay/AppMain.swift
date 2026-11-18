@@ -75,6 +75,11 @@ import SpeakWayCore
             if phase == .idle { self?.popover.hide() }
             else { self?.popover.show() }
         }.store(in: &cancellables)
+        model.voice.$previewText.map { !$0.isEmpty }.removeDuplicates()
+            .receive(on: RunLoop.main).sink { [weak self] hasPreview in
+                guard let self, hasPreview, model.voice.phase == .processing else { return }
+                popover.show()
+            }.store(in: &cancellables)
         #if DEBUG
         if OverlayPreview.isEnabled {
             let index = arguments.firstIndex(of: "--preview-overlay")
@@ -92,12 +97,18 @@ import SpeakWayCore
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard popover != nil else { return false }
-        popover.show(); return true
+        model.expandResult(); return true
     }
-    func applicationWillTerminate(_ notification: Notification) { model?.cancel() }
+    func applicationWillTerminate(_ notification: Notification) { model?.shutDown() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        model?.cancel()
-        RecordingArchive.whenSaved { MainActor.assumeIsolated { sender.reply(toApplicationShouldTerminate: true) } }
+        model?.shutDown()
+        let usage = model?.usage
+        RecordingArchive.whenSaved {
+            MainActor.assumeIsolated {
+                if let usage { usage.whenSaved { MainActor.assumeIsolated { sender.reply(toApplicationShouldTerminate: true) } } }
+                else { sender.reply(toApplicationShouldTerminate: true) }
+            }
+        }
         return .terminateLater
     }
 
@@ -118,7 +129,7 @@ import SpeakWayCore
         if OverlayPreview.isEnabled {
             let preview = NSMenuItem(); main.addItem(preview)
             let menu = NSMenu(title: "Preview"); preview.submenu = menu
-            for state in ["launcher", "preparing", "listening", "processing", "dictation", "translation", "search", "long", "error", "live typing", "cmux insertion"] {
+            for state in ["launcher", "preparing", "listening", "processing", "streaming", "streaming failure", "dictation", "bilingual", "translation", "search", "long", "error", "usage", "settings", "live typing", "cmux insertion", "direct paste", "review only", "paste unavailable"] {
                 let item = NSMenuItem(title: state.capitalized, action: #selector(previewState(_:)), keyEquivalent: "")
                 item.representedObject = state; item.target = self; menu.addItem(item)
             }
@@ -169,15 +180,17 @@ import SpeakWayCore
         let open = NSMenuItem(title: model.voice.result == nil ? "Show SpeakWay" : "Show result", action: #selector(openMain), keyEquivalent: ""); open.target = self; menu.addItem(open)
         let workspace = NSMenuItem(title: "Open workspace…", action: #selector(openWorkspace), keyEquivalent: ""); workspace.target = self; workspace.isEnabled = !model.voice.busy; menu.addItem(workspace)
         let history = NSMenuItem(title: "History…", action: #selector(openHistory), keyEquivalent: ""); history.target = self; history.isEnabled = !model.voice.busy; menu.addItem(history)
+        let usage = NSMenuItem(title: "API Usage…", action: #selector(openUsage), keyEquivalent: ""); usage.target = self; usage.isEnabled = !model.voice.busy; menu.addItem(usage)
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","); settings.target = self; menu.addItem(settings)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit SpeakWay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: status.button?.bounds.height ?? 20), in: status.button)
     }
     @objc private func chooseMode(_ sender: NSMenuItem) { if let raw = sender.representedObject as? String, let mode = VoiceMode(rawValue: raw) { model.mode = mode; model.start() } }
-    @objc private func openMain() { popover.show() }
-    @objc private func openWorkspace() { guard !model.voice.busy else { return }; model.showingSettings = false; model.showingHistory = false; showWindow() }
+    @objc private func openMain() { model.expandResult() }
+    @objc private func openWorkspace() { guard !model.voice.busy else { return }; model.showingUsage = false; model.showingSettings = false; model.showingHistory = false; showWindow() }
     @objc private func openHistory() { model.openHistory() }
+    @objc private func openUsage() { model.openUsage() }
     @objc private func openSettings() { model.openSettings() }
 
     private func runCommand(_ arguments: [String]) {

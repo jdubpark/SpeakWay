@@ -13,13 +13,14 @@ import SpeakWayCore
     private var cartesiaTranscript = CartesiaTranscript()
     private var isCartesia: Bool { settings.speechProvider == .cartesia }
     private var providerName: String { isCartesia ? "Cartesia" : "OpenAI" }
-    private var ready = false
+    private let ready = SpeechEvent()
+    private let completed = SpeechEvent()
     private var cancelled = false
-    private var failure: Error?
     private var byteCount = 0
     private let archive: RecordingArchive?
-    init(key: String, settings: Settings, archive: RecordingArchive? = nil) {
-        self.key = key; self.settings = settings; self.archive = archive
+    private let usage: SpeechUsageMeter?
+    init(key: String, settings: Settings, archive: RecordingArchive? = nil, usage: SpeechUsageMeter? = nil) {
+        self.key = key; self.settings = settings; self.archive = archive; self.usage = usage
     }
 
     func start(onText: @escaping (String) -> Void, onLevel: @escaping (Float) -> Void,
@@ -55,15 +56,24 @@ import SpeakWayCore
                     let data: Data
                     switch message { case .string(let value): data = Data(value.utf8); case .data(let value): data = value; @unknown default: continue }
                     guard let event = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                    if event["type"] as? String == "session.updated" { ready = true }
+                    if event["type"] as? String == "session.updated" { ready.resolve(.success(())) }
                     if isCartesia {
-                        try cartesiaTranscript.consume(event); onText(cartesiaTranscript.text)
+                        try cartesiaTranscript.consume(event)
+                        if cartesiaTranscript.completed { completed.resolve(.success(())) }
+                        onText(cartesiaTranscript.text)
+                        if cartesiaTranscript.completed { return }
                     } else {
-                        try transcript.consume(event); onText(transcript.text)
+                        try transcript.consume(event)
+                        if transcript.completed {
+                            usage?.finish(providerSeconds: transcript.audioSeconds, completed: true)
+                            completed.resolve(.success(()))
+                        }
+                        onText(transcript.text)
+                        if transcript.completed { return }
                     }
                 }
             } catch {
-                if !cancelled && !Task.isCancelled { failure = error; onFailure(error) }
+                if !cancelled && !Task.isCancelled { fail(error); onFailure(error) }
             }
         }
         // Do not gate the microphone on a network round trip. Early audio queues
@@ -76,18 +86,20 @@ import SpeakWayCore
                         else { continuation.resume() }
                     }
                 }
-                ready = true
+                ready.resolve(.success(()))
             } else {
                 try await send(ProviderWire.transcriptionConfiguration(model: settings.transcriptionModel, locale: settings.locale))
-                try await waitUntil(seconds: 15) { self.ready }
+                try await ready.wait(timeout: .seconds(15), message: "OpenAI live timed out. Check your connection and model access in Settings.")
             }
         }, send: { [self] data in
+            if !isCartesia { usage?.willSendAudio() }
             if isCartesia { try await socket.send(.data(data)) }
             else { try await send(["type": "input_audio_buffer.append", "audio": data.base64EncodedString()]) }
             byteCount += data.count
+            if !isCartesia { usage?.didSendAudio(bytes: data.count) }
         }, onFailure: { [weak self] error in
             guard let self, !cancelled else { return }
-            failure = error; onFailure(error)
+            fail(error); onFailure(error)
         })
         self.sender = sender
         let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!
@@ -105,7 +117,7 @@ import SpeakWayCore
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(30))
             if !Task.isCancelled {
-                failure = SpeakWayError.message("\(providerName) timed out while finishing your recording.")
+                fail(SpeakWayError.message("\(providerName) timed out while finishing your recording."))
                 socket?.cancel(with: .goingAway, reason: nil)
             }
         }
@@ -114,7 +126,7 @@ import SpeakWayCore
         guard byteCount >= 4800 else { cancel(); throw SpeakWayError.message("The recording was too short. Speak for at least a moment, then press Fn again.") }
         if isCartesia { try await socket?.send(.string("finalize")) }
         else { try await send(["type": "input_audio_buffer.commit"]) }
-        try await waitUntil(seconds: 25) { self.isCartesia ? self.cartesiaTranscript.completed : self.transcript.completed }
+        try await completed.wait(timeout: .seconds(25), message: "\(providerName) live timed out. Check your connection and model access in Settings.")
         let text = isCartesia ? cartesiaTranscript.text : transcript.text
         if isCartesia { try? await socket?.send(.string("close")) }
         return text
@@ -126,18 +138,15 @@ import SpeakWayCore
         try await socket.send(.string(String(decoding: data, as: UTF8.self)))
     }
 
-    private func waitUntil(seconds: Double, _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(seconds * 1000)))
-        while !predicate() {
-            if let failure { throw failure }
-            if cancelled { throw CancellationError() }
-            guard ContinuousClock.now < deadline else { throw SpeakWayError.message("\(providerName) live timed out. Check your connection and model access in Settings.") }
-            try await Task.sleep(for: .milliseconds(25))
-        }
+    private func fail(_ error: Error) {
+        ready.resolve(.failure(error)); completed.resolve(.failure(error))
     }
 
     func cancel() {
-        cancelled = true; capture.stop(); sender?.cancel(); receiveTask?.cancel()
+        cancelled = true
+        fail(CancellationError())
+        capture.stop(); sender?.cancel(); receiveTask?.cancel()
         socket?.cancel(with: .normalClosure, reason: nil); networkSession?.invalidateAndCancel()
+        usage?.finish(providerSeconds: transcript.audioSeconds, completed: transcript.completed)
     }
 }
