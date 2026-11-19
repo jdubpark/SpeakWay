@@ -276,7 +276,7 @@ import SpeakWayCore
                 showOverlay?(); return
             }
             speech = PersonalSpeech(key: key, settings: snapshot, profile: profile, archive: recordingArchive,
-                                    usage: SpeechUsageMeter(store: usage, mode: mode, model: SpeakerTranscription.model))
+                                    mode: mode, usageStore: usage)
         } else {
             speech = LiveSpeech(key: key, settings: snapshot, archive: recordingArchive,
                                 usage: SpeechUsageMeter(store: usage, mode: mode, model: snapshot.transcriptionModel))

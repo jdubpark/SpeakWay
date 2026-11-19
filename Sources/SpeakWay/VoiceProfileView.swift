@@ -58,7 +58,7 @@ struct VoiceProfileView: View {
             Text("English prefers the English sample; Korean prefers the Korean sample. Korean + English and Auto combine both language samples when both are saved. If a language sample is missing, an existing sample or the other language sample may be used.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            Text("Samples stay on this Mac. After a protected recording finishes, its language-specific or combined reference is sent to OpenAI with the recording. Only matched speech is used for text; overlapping words may be skipped, and matching can make mistakes.")
+            Text("When SpeakWay matches voices, it sends your recording and the selected sample to OpenAI after you finish. It keeps words labeled as yours and skips overlapping speakers. Matching can make mistakes.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             if model.settings.saveHistory {

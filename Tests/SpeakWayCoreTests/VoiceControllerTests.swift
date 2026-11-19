@@ -15,7 +15,7 @@ import Testing
         if delayStart { await withCheckedContinuation { startGate = $0 } }
         onText(text)
     }
-    func finish() async throws -> String { finishes += 1; return text }
+    func finish(onStatus: @MainActor (String) -> Void) async throws -> String { finishes += 1; return text }
     func cancel() { cancellations += 1 }
 }
 

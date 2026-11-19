@@ -112,7 +112,7 @@ import SpeakWayCore
         }, onLevel: onLevel, onFailure: onFailure)
     }
 
-    func finish() async throws -> String {
+    func finish(onStatus: @MainActor (String) -> Void) async throws -> String {
         capture.stop()
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(30))

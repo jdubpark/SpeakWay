@@ -73,7 +73,7 @@ import SpeakWayCore
         }, onLevel: onLevel, onFailure: onFailure)
     }
 
-    func finish() async throws -> String {
+    func finish(onStatus: @MainActor (String) -> Void) async throws -> String {
         capture.stop(); continuation?.finish()
         guard let analyzer else { throw SpeakWayError.message("The speech session was not started.") }
         var timedOut = false

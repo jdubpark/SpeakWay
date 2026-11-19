@@ -83,7 +83,7 @@ struct OverlayView: View {
         .accessibilityLabel("\(voice.mode.title): \(captureTitle)")
         .help(voice.phase == .listening
               ? model.settings.onlyMyVoice
-                ? "Audio stays on this Mac until you finish. Then the recording and your sample go to OpenAI for matching. Press fn or the right Option key to finish, or Escape to cancel."
+                ? "Audio stays on this Mac until you finish. Your voice sample goes to OpenAI when matching is used. Press fn or the right Option key to finish, or Escape to cancel."
                 : "Audio streams to OpenAI. Press fn or the right Option key to finish, or Escape to cancel."
               : captureDetail)
     }
@@ -92,9 +92,7 @@ struct OverlayView: View {
         switch voice.phase {
         case .preparing: return "Getting ready…"
         case .listening: return "Listening"
-        default:
-            if let provider = voice.fallbackProvider { return "Switching to \(provider)…" }
-            return voice.mode == .translate ? "Translating…" : voice.mode == .ask ? "Finding an answer…" : "Polishing your words…"
+        default: return voice.processingTitle
         }
     }
 

@@ -84,11 +84,12 @@ public struct Settings: Codable, Equatable {
     public var webSearch = true
     public var saveHistory = true
     public var onlyMyVoice = false
+    public var adaptiveVoiceMatching = false
     private var textPolicyVersion = 1
     private var languagePolicyVersion = 1
     public init() {}
     private enum CodingKeys: String, CodingKey {
-        case speechProvider, textProvider, locale, targetLanguage, openAIModel, transcriptionModel, cartesiaModel, inklingModel, ollamaModel, autoInsert, liveDictation, webSearch, saveHistory, onlyMyVoice, textPolicyVersion, languagePolicyVersion
+        case speechProvider, textProvider, locale, targetLanguage, openAIModel, transcriptionModel, cartesiaModel, inklingModel, ollamaModel, autoInsert, liveDictation, webSearch, saveHistory, onlyMyVoice, adaptiveVoiceMatching, textPolicyVersion, languagePolicyVersion
     }
     public init(from decoder: Decoder) throws {
         self.init()
@@ -107,6 +108,7 @@ public struct Settings: Codable, Equatable {
         webSearch = try c.decodeIfPresent(Bool.self, forKey: .webSearch) ?? webSearch
         saveHistory = try c.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? saveHistory
         onlyMyVoice = try c.decodeIfPresent(Bool.self, forKey: .onlyMyVoice) ?? false
+        adaptiveVoiceMatching = try c.decodeIfPresent(Bool.self, forKey: .adaptiveVoiceMatching) ?? false
         textPolicyVersion = try c.decodeIfPresent(Int.self, forKey: .textPolicyVersion) ?? 0
         if textPolicyVersion < 1 {
             // Apply the requested model and conditional search once. Later edits survive restarts.
@@ -129,9 +131,14 @@ public struct Settings: Codable, Equatable {
         return result
     }
     public var privacySummary: String {
-        let audio = onlyMyVoice
-            ? "Your voice sample and recording are sent to OpenAI after you finish speaking."
-            : speechProvider == .local ? "Audio stays on your Mac." : "Audio streams to \(speechProvider == .openAI ? "OpenAI" : "Cartesia") while you speak."
+        let audio: String
+        if onlyMyVoice && adaptiveVoiceMatching {
+            audio = "Your recording goes to OpenAI after you finish. Your voice sample is included when speaker matching is needed."
+        } else if onlyMyVoice {
+            audio = "Your voice sample and recording are sent to OpenAI after you finish speaking."
+        } else {
+            audio = speechProvider == .local ? "Audio stays on your Mac." : "Audio streams to \(speechProvider == .openAI ? "OpenAI" : "Cartesia") while you speak."
+        }
         switch textProvider {
         case .openAI: return audio + " Text goes to OpenAI when you send."
         case .thinkingMachines: return audio + " Text goes to Thinking Machines when you send."

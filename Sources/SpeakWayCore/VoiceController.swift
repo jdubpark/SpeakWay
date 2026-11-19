@@ -3,7 +3,7 @@ import Combine
 
 @MainActor public protocol SpeechSession: AnyObject {
     func start(onText: @escaping (String) -> Void, onLevel: @escaping (Float) -> Void, onFailure: @escaping (Error) -> Void) async throws
-    func finish() async throws -> String
+    func finish(onStatus: @MainActor (String) -> Void) async throws -> String
     func cancel()
 }
 
@@ -21,6 +21,7 @@ public enum ProcessingUpdate: Sendable {
     @Published public private(set) var transcript = ""
     @Published public private(set) var preContext = ""
     @Published public private(set) var previewText = ""
+    @Published public private(set) var processingTitle = ""
     /// Set while the fallback provider is producing this turn's text, for the capture bar.
     @Published public private(set) var fallbackProvider: String?
     @Published public private(set) var result: TextResult?
@@ -62,6 +63,11 @@ public enum ProcessingUpdate: Sendable {
         self.preContext = preContext
         self.targetLanguage = settings.targetLanguage; self.webSearch = settings.webSearch
         self.process = process; self.session = session
+        if settings.onlyMyVoice {
+            processingTitle = settings.adaptiveVoiceMatching ? "Checking for background sound…" : "Matching your voice…"
+        } else {
+            processingTitle = "Finishing your transcript…"
+        }
         liveUpdate?.cancel(); liveUpdate = nil; liveSession?.stop(); liveSession = nil
         liveDictationStatus = .off
         // Speaker matching happens only after capture finishes. Never let a
@@ -98,7 +104,10 @@ public enum ProcessingUpdate: Sendable {
         phase = .processing; level = 0; deadline?.cancel()
         work = Task { [self] in
             do {
-                let finalText = try await session.finish()
+                let finalText = try await session.finish { [weak self] title in
+                    guard let self, self.generation == id, self.phase == .processing else { return }
+                    self.processingTitle = title
+                }
                 guard generation == id, !Task.isCancelled else { return }
                 transcript = finalText
                 scheduleLiveUpdate(id: id)
@@ -106,6 +115,7 @@ public enum ProcessingUpdate: Sendable {
                                           preContext: preContext,
                                           targetLanguage: targetLanguage, webSearch: webSearch)
                 try request.validate()
+                processingTitle = request.mode == .dictate ? "Polishing your words…" : Self.activity(for: request.mode) + "…"
                 deadline = Task { [weak self] in
                     try? await Task.sleep(for: self?.processingTimeout(request.mode) ?? .seconds(45))
                     guard let self, !Task.isCancelled, generation == id, phase == .processing else { return }
@@ -119,6 +129,7 @@ public enum ProcessingUpdate: Sendable {
                     case .fallback(let provider):
                         // OpenAI's partial text is abandoned; the capture bar shows the switch instead.
                         self.clearPreview(); self.fallbackProvider = provider
+                        self.processingTitle = "Switching to \(provider)…"
                     }
                 }
                 guard generation == id, !Task.isCancelled else { return }

@@ -242,13 +242,17 @@ func microphoneConversionPreservesVoiceWithAdditionalProcessingChannels(channels
     #expect(throws: (any Error).self) { try samples.reference(for: "auto") }
 }
 
-@Test func diarizedRequestSendsWavReferenceAndOnlySupportedFields() throws {
+@Test func diarizedRequestSendsLosslessAudioAndOnlySupportedFields() async throws {
     var samples = VoiceSamples()
     samples[.english] = try VoiceProfile(pcm: samplePCM(seconds: 4, amplitude: 1_200))
     samples[.korean] = try VoiceProfile(pcm: samplePCM(seconds: 4, amplitude: 1_900))
     let profile = try #require(try samples.reference(for: "ko-en"))
     let recording = samplePCM(seconds: 1)
-    let request = try SpeakerTranscription.makeRequest(pcm: recording, profile: profile, key: " test-key ", locale: "en-US")
+    let upload = try await SpeakerTranscription.match(profile).prepare(pcm: recording, key: " test-key ", locale: "en-US")
+    let request = upload.request
+    #expect(upload.sentPCMBytes == recording.count + profile.pcm.count)
+    #expect(upload.modelName == "gpt-4o-transcribe-diarize")
+    #expect(throws: (any Error).self) { try upload.transcript(from: Data(#"{"text":"uncertain speaker"}"#.utf8)) }
     #expect(request.url?.absoluteString == "https://api.openai.com/v1/audio/transcriptions" && request.httpMethod == "POST")
     #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-key")
     let boundary = try #require(request.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: "boundary=").last)
@@ -257,7 +261,7 @@ func microphoneConversionPreservesVoiceWithAdditionalProcessingChannels(channels
     let fields = String(decoding: body[..<filePart.lowerBound], as: UTF8.self)
     #expect(fields.contains("name=\"model\"\r\n\r\ngpt-4o-transcribe-diarize"))
     #expect(fields.contains("name=\"response_format\"\r\n\r\ndiarized_json"))
-    #expect(fields.contains("name=\"chunking_strategy\"\r\n\r\nauto"))
+    #expect(!fields.contains("name=\"chunking_strategy\""))
     #expect(fields.contains("name=\"known_speaker_names[]\"\r\n\r\nme"))
     #expect(fields.components(separatedBy: "name=\"known_speaker_names[]\"").count - 1 == 1)
     #expect(fields.components(separatedBy: "name=\"known_speaker_references[]\"").count - 1 == 1)
@@ -268,24 +272,77 @@ func microphoneConversionPreservesVoiceWithAdditionalProcessingChannels(channels
     let referenceField = try #require(fields.range(of: "name=\"known_speaker_references[]\"\r\n\r\n"))
     let reference = String(fields[referenceField.upperBound...]).components(separatedBy: "\r\n")[0]
     let encoded = try #require(reference.split(separator: ",", maxSplits: 1).last)
-    #expect(reference.hasPrefix("data:audio/wav;base64,"))
-    #expect(Data(base64Encoded: String(encoded)) == profile.wavData)
-    #expect(body.range(of: Data("RIFF".utf8)) != nil)
+    let referenceAudio = try #require(Data(base64Encoded: String(encoded)))
+    #expect(reference.hasPrefix("data:audio/mp4;base64,"))
+    let fileHeaders = Data("filename=\"recording.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n".utf8)
+    let audioStart = try #require(body.range(of: fileHeaders)?.upperBound)
+    let audioEnd = body.endIndex - Data("\r\n--\(boundary)--\r\n".utf8).count
+    let recordingAudio = body[audioStart..<audioEnd]
+    #expect(body.count < recording.count + profile.pcm.count)
+    for (audio, original) in [(referenceAudio, profile.pcm), (recordingAudio, recording)] {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try audio.write(to: url)
+        let decoded = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true)
+        #expect(decoded.fileFormat.sampleRate == 24_000 && decoded.fileFormat.channelCount == 1)
+        #expect(decoded.length == original.count / 2)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: decoded.processingFormat, frameCapacity: AVAudioFrameCount(decoded.length)))
+        try decoded.read(into: buffer)
+        let samples = try #require(buffer.int16ChannelData?[0])
+        #expect(Data(bytes: samples, count: Int(buffer.frameLength) * 2) == original)
+    }
 
     for locale in ["ko-en", "auto"] {
-        let bilingual = try SpeakerTranscription.makeRequest(pcm: recording, profile: profile, key: "key", locale: locale)
-        let multipart = String(decoding: try #require(bilingual.httpBody), as: UTF8.self)
+        let bilingual = try await SpeakerTranscription.match(profile).prepare(pcm: recording, key: "key", locale: locale)
+        let multipart = String(decoding: try #require(bilingual.request.httpBody), as: UTF8.self)
         #expect(!multipart.contains("name=\"language\""))
         #expect(!multipart.contains("name=\"languages\""))
     }
-    #expect(throws: (any Error).self) { try SpeakerTranscription.makeRequest(pcm: Data(), profile: profile, key: "key", locale: "en-US") }
+    let thirtySeconds = Data(repeating: 0, count: 30 * 24_000 * 2)
+    for (pcm, needsChunking) in [(thirtySeconds, false), (thirtySeconds + Data([0, 0]), true)] {
+        let turn = try await SpeakerTranscription.match(profile).prepare(pcm: pcm, key: "key", locale: "auto")
+        let payload = try #require(turn.request.httpBody)
+        #expect((payload.range(of: Data("name=\"chunking_strategy\"\r\n\r\nauto".utf8)) != nil) == needsChunking)
+    }
+    // A very short input can be smaller as WAV than the compressed container's headers.
+    let shortRecording = recording.prefix(2)
+    let shortRequest = try await SpeakerTranscription.match(profile).prepare(pcm: shortRecording, key: "key", locale: "en-US")
+    let shortBody = try #require(shortRequest.request.httpBody)
+    let wavHeaders = Data("filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
+    #expect(shortBody.range(of: try wavHeaders + PCM24KMonoWAV.data(from: shortRecording)) != nil)
+    await #expect(throws: (any Error).self) { try await SpeakerTranscription.match(profile).prepare(pcm: Data(), key: "key", locale: "en-US") }
     let overLimit = Data(repeating: 1, count: 24_000 * 2 * 310 + 2)
-    #expect(throws: (any Error).self) { try SpeakerTranscription.makeRequest(pcm: overLimit, profile: profile, key: "key", locale: "en-US") }
+    await #expect(throws: (any Error).self) { try await SpeakerTranscription.match(profile).prepare(pcm: overLimit, key: "key", locale: "en-US") }
+}
+
+@Test func quietRoomTranscriptionOmitsReferenceAndUsesOnlyPlainResponses() async throws {
+    let recording = samplePCM(seconds: 1)
+    for locale in ["ko-en", "ko-KR", "auto"] {
+        let upload = try await SpeakerTranscription.quietRoom.prepare(pcm: recording, key: "key", locale: locale)
+        let body = try #require(upload.request.httpBody)
+        let file = try #require(body.range(of: Data("name=\"file\"".utf8)))
+        let fields = String(decoding: body[..<file.lowerBound], as: UTF8.self)
+        #expect(fields.contains("name=\"model\"\r\n\r\ngpt-transcribe\r\n"))
+        #expect(fields.contains("name=\"response_format\"\r\n\r\njson\r\n"))
+        #expect(!fields.contains("known_speaker") && !fields.contains("chunking_strategy"))
+        #expect(fields.contains("name=\"languages[]\"\r\n\r\nko\r\n") == (locale == "ko-en"))
+        #expect(fields.contains("name=\"languages[]\"\r\n\r\nen\r\n") == (locale == "ko-en"))
+        #expect(fields.contains("name=\"language\"\r\n\r\nko\r\n") == (locale == "ko-KR"))
+        #expect(upload.sentPCMBytes == recording.count && upload.modelName == "gpt-transcribe")
+    }
+    let upload = try await SpeakerTranscription.quietRoom.prepare(pcm: recording, key: "key", locale: "en-US")
+    let response = Data(#"{"text":"Bonjour, 다음 주.","usage":{"type":"duration","seconds":1.0}}"#.utf8)
+    #expect(try upload.transcript(from: response) == "Bonjour, 다음 주.")
+    #expect(upload.providerDuration(in: response) == 1.0)
+    for invalid in [#"{"text":"  "}"#, #"{"error":{"message":"failure"},"text":"details"}"#,
+                    #"{"text":"mixed speakers","segments":[]}"#] {
+        #expect(throws: (any Error).self) { try upload.transcript(from: Data(invalid.utf8)) }
+    }
 }
 
 @Test func diarizedResponseKeepsOnlyExplicitMatchedKoreanAndEnglishSegments() throws {
     let response = Data(#"{"text":"UNFILTERED: include every voice","duration":3.4,"segments":[{"speaker":"speaker_0","text":"Video voice first","start":0,"end":0.8},{"speaker":"me","text":"안녕하세요","start":1,"end":1.5},{"speaker":"speaker_1","text":"Someone nearby","start":1.7,"end":2.1},{"speaker":"me","text":"the meeting is tomorrow.","start":2.2,"end":3.1}]}"#.utf8)
-    let result = try SpeakerTranscription.decodeResponse(response)
+    let result = try SpeakerTranscription.decodeMatchedResponse(response)
     #expect(result.text == "안녕하세요 the meeting is tomorrow.")
     #expect(result.audioSeconds == 3.4)
 }
@@ -297,21 +354,25 @@ func microphoneConversionPreservesVoiceWithAdditionalProcessingChannels(channels
     let malformed = Data(#"{"segments":[{"speaker":"me","text":"Bad time","start":2,"end":1}]}"#.utf8)
     let outOfOrder = Data(#"{"segments":[{"speaker":"speaker_0","text":"First","start":2,"end":3},{"speaker":"me","text":"Second","start":1,"end":1.5}]}"#.utf8)
     for response in [noMatch, overallTextOnly, missingLabel, malformed, outOfOrder] {
-        #expect(throws: (any Error).self) { try SpeakerTranscription.decodeResponse(response) }
+        #expect(throws: (any Error).self) { try SpeakerTranscription.decodeMatchedResponse(response) }
     }
 
     let partiallyOverlapped = Data(#"{"segments":[{"speaker":"me","text":"ambiguous words","start":0,"end":1.1},{"speaker":"speaker_1","text":"nearby overlap","start":0.9,"end":1.2},{"speaker":"me","text":"keep these words","start":1.3,"end":2}]}"#.utf8)
-    #expect(try SpeakerTranscription.decodeResponse(partiallyOverlapped).text == "keep these words")
+    #expect(try SpeakerTranscription.decodeMatchedResponse(partiallyOverlapped).text == "keep these words")
     let onlyOverlap = Data(#"{"segments":[{"speaker":"me","text":"ambiguous words","start":0,"end":1.1},{"speaker":"speaker_1","text":"nearby overlap","start":0.9,"end":1.2}]}"#.utf8)
-    #expect(throws: (any Error).self) { try SpeakerTranscription.decodeResponse(onlyOverlap) }
+    #expect(throws: (any Error).self) { try SpeakerTranscription.decodeMatchedResponse(onlyOverlap) }
 }
 
 @Test func onlyMyVoiceSettingsMigrateDefaultOffAndExplainFinishTimeAudioTransfer() throws {
     let oldSettings = Data(#"{"textPolicyVersion":1,"languagePolicyVersion":1,"autoInsert":false}"#.utf8)
-    var settings = try JSONDecoder().decode(Settings.self, from: oldSettings)
+    let settings = try JSONDecoder().decode(Settings.self, from: oldSettings)
     #expect(!settings.onlyMyVoice && !settings.autoInsert)
-    settings.onlyMyVoice = true
-    let restored = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
-    #expect(restored.onlyMyVoice && !restored.autoInsert)
-    #expect(restored.privacySummary.contains("voice sample and recording are sent to OpenAI after you finish speaking"))
+    let oldProtectedSettings = Data(#"{"onlyMyVoice":true,"autoInsert":false}"#.utf8)
+    var stored = try JSONDecoder().decode(Settings.self, from: oldProtectedSettings)
+    #expect(stored.onlyMyVoice && !stored.adaptiveVoiceMatching)
+    #expect(stored.privacySummary.contains("voice sample and recording are sent to OpenAI after you finish speaking"))
+    stored.adaptiveVoiceMatching = true
+    let restored = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(stored))
+    #expect(restored.onlyMyVoice && restored.adaptiveVoiceMatching && !restored.autoInsert)
+    #expect(restored.privacySummary.contains("Your voice sample is included when speaker matching is needed"))
 }

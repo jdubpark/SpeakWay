@@ -211,7 +211,7 @@ struct WorkspaceView: View {
         switch voice.phase {
         case .preparing: return "Getting ready…"
         case .listening: return "Listening"
-        case .processing: return "Working on it…"
+        case .processing: return voice.processingTitle
         default: return model.mode == .dictate ? "Ready when you are." : model.mode == .ask ? "What’s on your mind?" : "Choose your words. Change the language."
         }
     }
@@ -262,7 +262,7 @@ struct SettingsView: View {
                     Text("Korean + English lets you switch languages in the same recording. Dictation keeps Korean in Hangul and English in English.")
                         .font(.caption).foregroundStyle(.secondary)
                     if model.settings.onlyMyVoice {
-                        LabeledContent("Effective model", value: SpeakerTranscription.model)
+                        LabeledContent("Speaker matching", value: SpeakerTranscription.model)
                             .accessibilityIdentifier("effectiveSpeechModel")
                         Text("Audio stays on this Mac until you finish the recording.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -275,6 +275,16 @@ struct SettingsView: View {
                 Section("Your voice") {
                     Toggle("Only my voice", isOn: $model.settings.onlyMyVoice)
                         .disabled(model.voiceEnrollmentBusy)
+                    if model.settings.onlyMyVoice {
+                        Picker("Voice matching", selection: $model.settings.adaptiveVoiceMatching) {
+                            Text("Always match").tag(false)
+                            Text("Adaptive").tag(true)
+                        }
+                        if model.settings.adaptiveVoiceMatching {
+                            Text("Clean speech skips voice matching. SpeakWay uses your sample when it detects interference or is unsure. Another person speaking clearly can be transcribed.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     VoiceProfileView(model: model)
                 }
                 Section("Cleanup, answers & translation") {

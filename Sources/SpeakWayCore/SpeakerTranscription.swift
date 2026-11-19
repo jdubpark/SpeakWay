@@ -1,11 +1,15 @@
 import CoreFoundation
 import Foundation
 
-/// Builds a diarized request and accepts only explicitly reference-matched speech.
-public enum SpeakerTranscription {
+/// Selects a single file transcription request before any audio leaves the Mac.
+public enum SpeakerTranscription: Sendable {
+    case match(VoiceProfile)
+    case quietRoom
+
     /// OpenAI documents this deprecated model for retirement on 2027-02-26.
     /// Never fall back to unfiltered transcription if it becomes unavailable.
     public static let model = "gpt-4o-transcribe-diarize"
+    public static let quietRoomModel = "gpt-transcribe"
     public static let retirementDateISO8601 = "2027-02-26"
     public static let speakerName = "me"
     public static let endpoint = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
@@ -17,40 +21,99 @@ public enum SpeakerTranscription {
         public let audioSeconds: Double?
     }
 
-    public static func makeRequest(pcm: Data, profile: VoiceProfile, key: String, locale: String) throws -> URLRequest {
+    private var modelName: String {
+        switch self {
+        case .match: return Self.model
+        case .quietRoom: return Self.quietRoomModel
+        }
+    }
+
+    public struct Upload: Sendable {
+        public let request: URLRequest
+        public let sentPCMBytes: Int
+        fileprivate let route: SpeakerTranscription
+
+        public var modelName: String { route.modelName }
+
+        public func transcript(from data: Data) throws -> String {
+            switch route {
+            case .match:
+                return try SpeakerTranscription.decodeMatchedResponse(data).text
+            case .quietRoom:
+                guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      object["error"] == nil, object["segments"] == nil,
+                      let text = (object["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty else {
+                    throw SpeakWayError.message("OpenAI returned no usable transcription. Try recording again.")
+                }
+                return text
+            }
+        }
+
+        public func providerDuration(in data: Data) -> Double? {
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            let usage = object["usage"] as? [String: Any]
+            if usage?["type"] as? String == "duration",
+               let seconds = SpeakerTranscription.number(usage?["seconds"]), seconds.isFinite, seconds > 0,
+               seconds <= 310 + Double(VoiceProfile.maximumSeconds) {
+                return seconds
+            }
+            guard let seconds = SpeakerTranscription.number(object["duration"]),
+                  seconds.isFinite, seconds > 0, seconds <= 310 else { return nil }
+            return seconds
+        }
+    }
+
+    @concurrent public func prepare(pcm: Data, key: String, locale: String) async throws -> Upload {
+        try Task.checkCancellation()
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else { throw SpeakWayError.message("Add your OpenAI API key in Settings.") }
-        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= maxPCMBytes else {
+        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= Self.maxPCMBytes else {
             throw SpeakWayError.message("Recording must be non-empty 24 kHz mono audio and no longer than 310 seconds.")
         }
-        let wav = try PCM24KMonoWAV.data(from: pcm)
-        guard wav.count <= maxFileBytes else { throw SpeakWayError.message("This recording exceeds OpenAI’s 25 MB file limit.") }
+        let recording = try LosslessUploadAudio(pcm: pcm)
+        guard recording.data.count <= Self.maxFileBytes else { throw SpeakWayError.message("This recording exceeds OpenAI’s 25 MB file limit.") }
 
         let boundary = "SpeakWay-\(UUID().uuidString)"
         var body = Data()
         func field(_ name: String, _ value: String) {
             body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)
         }
-        field("model", model)
-        field("response_format", "diarized_json")
-        field("chunking_strategy", "auto")
-        field("known_speaker_names[]", speakerName)
-        field("known_speaker_references[]", "data:audio/wav;base64,\(profile.wavData.base64EncodedString())")
-        if let language = languageCode(for: locale) { field("language", language) }
-        body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8)
-        body.append(wav)
+        field("model", modelName)
+        var sentPCMBytes = pcm.count
+        switch self {
+        case .match(let profile):
+            let reference = try LosslessUploadAudio(pcm: profile.pcm)
+            field("response_format", "diarized_json")
+            // Short recordings fit in a single block without server-side voice activity detection.
+            if pcm.count > 30 * VoiceProfile.sampleRate * MemoryLayout<Int16>.size {
+                field("chunking_strategy", "auto")
+            }
+            field("known_speaker_names[]", Self.speakerName)
+            field("known_speaker_references[]", "data:\(reference.mediaType);base64,\(reference.data.base64EncodedString())")
+            sentPCMBytes += profile.pcm.count
+        case .quietRoom:
+            field("response_format", "json")
+            if locale == "ko-en" {
+                field("languages[]", "ko")
+                field("languages[]", "en")
+            }
+        }
+        if let language = Self.languageCode(for: locale) { field("language", language) }
+        body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.\(recording.fileExtension)\"\r\nContent-Type: \(recording.mediaType)\r\n\r\n".utf8)
+        body.append(recording.data)
         body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
 
-        var request = URLRequest(url: endpoint)
+        var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
         request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        return request
+        return Upload(request: request, sentPCMBytes: sentPCMBytes, route: self)
     }
 
-    public static func decodeResponse(_ data: Data) throws -> Result {
+    static func decodeMatchedResponse(_ data: Data) throws -> Result {
         guard let object = try? JSONSerialization.jsonObject(with: data), let root = object as? [String: Any],
               let rawSegments = root["segments"] as? [[String: Any]] else {
             throw malformedResponse()

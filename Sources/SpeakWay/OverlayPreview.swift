@@ -186,7 +186,7 @@ import SpeakWayCore
                 }
             }
         }
-        func finish() async throws -> String { update?.cancel(); return "Tuesday at three. Actually Wednesday at two. Make a list: bring notes, book the room." }
+        func finish(onStatus: @MainActor (String) -> Void) async throws -> String { update?.cancel(); return "Tuesday at three. Actually Wednesday at two. Make a list: bring notes, book the room." }
         func cancel() { update?.cancel() }
     }
 
@@ -199,7 +199,7 @@ import SpeakWayCore
             onText("Preview: book the small room for Tuesday. Oh wait, that’s incorrect. I meant the large room on Wednesday at two. Make these bullet points: review the design, confirm the next steps. Number one, send the draft to Alice, sorry Bob. Number two, book the room.")
             onLevel(0.45)
         }
-        func finish() async throws -> String {
+        func finish(onStatus: @MainActor (String) -> Void) async throws -> String {
             bilingual ? "내일 meeting은 세 시, 아니 두 시예요. 디자인을 검토해 주세요. Send the draft to Alice, sorry, Bob." : "Preview: the small room Tuesday… oh wait, I meant the large room Wednesday at two. Send it to Alice, sorry, Bob. Make the actions a list."
         }
         func cancel() {}

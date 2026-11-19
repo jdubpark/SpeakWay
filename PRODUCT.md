@@ -15,7 +15,7 @@ Press a button, speak, and press again to process the recording. Dictate polishe
 - Use OpenAI only for now, for both speech and text processing. This supersedes the initial hybrid-provider exploration.
 - Use `gpt-6-luna` for cleanup, answers, and translation.
 - Support Korean and English in the same recording, preserving Hangul and English during dictation cleanup. Default to both languages.
-- Offer reference-based voice matching to keep the user’s words when background noise, other people, or video playback reach the microphone. Enrollment must be explicit; unmatched and overlapping speaker segments must never fall back to the whole transcript.
+- Offer reference-based voice matching to keep the user’s words when background noise, other people, or video playback reach the microphone. Always match uses the enrolled voice on every turn. Adaptive checks the recording locally and skips speaker identification for clean speech. A clean recording of another person may pass. Both choices require enrollment. A failed match or overlapping speaker segments must never fall back to the whole transcript.
 - Track this app's API usage and estimated USD cost locally, with speech, text, and web-search breakdowns. Retain usage when history is off and flag unknown costs.
 - Apply the supplied No AI Slop and Simplified Technical English rules to Ask answers only, not intelligent transcription.
 - Allow web search only in Ask when the question requires current or external information. The user can disable search.
