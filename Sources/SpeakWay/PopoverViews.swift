@@ -83,7 +83,9 @@ struct OverlayView: View {
         .accessibilityLabel("\(voice.mode.title): \(captureTitle)")
         .help(voice.phase == .listening
               ? model.settings.onlyMyVoice
-                ? "Audio stays on this Mac until you finish. Your voice sample goes to OpenAI when matching is used. Press fn or the right Option key to finish, or Escape to cancel."
+                ? model.localVoiceMatcherReady
+                    ? "Only speech verified as your voice on this Mac streams to OpenAI. Your voice sample is sent only if cloud matching is needed. Press fn or the right Option key to finish, or Escape to cancel."
+                    : "Audio stays on this Mac until you finish. Your voice sample goes to OpenAI when cloud matching is used. Press fn or the right Option key to finish, or Escape to cancel."
                 : "Audio streams to OpenAI. Press fn or the right Option key to finish, or Escape to cancel."
               : captureDetail)
     }

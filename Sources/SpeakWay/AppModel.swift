@@ -28,6 +28,10 @@ import SpeakWayCore
     @Published private(set) var voiceEnrollmentLevel: Float = 0
     @Published private(set) var voiceEnrollmentKind: VoiceSampleKind?
     @Published private(set) var voiceSamplesUnreadable = false
+    @Published private(set) var voiceMatcherStatus: VoiceMatcherModelStatus = .notDownloaded
+    var localVoiceMatcherReady: Bool {
+        readyLocalEngine != nil && !voiceSamples.isEmpty && cachedVoiceprints?.sourceSamples == voiceSamples
+    }
     @Published private(set) var terminalDeliveryPending = false
     @Published private(set) var resultPresentation: ResultPresentation = .expanded
     var popoverLayout: PopoverLayout {
@@ -54,6 +58,12 @@ import SpeakWayCore
     private var permissionTimer: Timer?
     private var notificationTokens: [NSObjectProtocol] = []
     private var voiceProfileStore: VoiceProfileStore?
+    private let speechHTTPClient = SpeechHTTPClient()
+    private let voiceReferenceCache = VoiceReferenceCache()
+    private let voiceMatcherStore = VoiceMatcherModelStore()
+    private var readyLocalEngine: WeSpeakerEngine?
+    private var cachedVoiceprints: EnrolledVoiceprints?
+    private var voiceMatcherTask: Task<Void, Never>?
     private var voiceEnrollment: VoiceEnrollment?
     private var voiceEnrollmentTask: Task<Void, Never>?
     private var voiceEnrollmentGeneration = UUID()
@@ -102,6 +112,9 @@ import SpeakWayCore
             // is missing or damaged. A replacement can be recorded in Settings.
             voiceSampleError = error.localizedDescription
             voiceSamplesUnreadable = true
+        }
+        if settings.onlyMyVoice && !voiceSamples.isEmpty {
+            prepareLocalVoiceMatcher()
         }
         for provider in [CredentialProvider.openAI, .deepSeek] {
             let key = Keychain.read(provider)
@@ -185,6 +198,9 @@ import SpeakWayCore
         if OverlayPreview.isEnabled { return }
         #endif
         if let data = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(data, forKey: "settings") }
+        if settings.onlyMyVoice && !voiceSamples.isEmpty && (readyLocalEngine == nil || cachedVoiceprints?.sourceSamples != voiceSamples) {
+            prepareLocalVoiceMatcher()
+        }
     }
     func saveKey(_ value: String, for provider: CredentialProvider) throws {
         try Keychain.save(value, for: provider)
@@ -204,6 +220,8 @@ import SpeakWayCore
         #if DEBUG
         if OverlayPreview.isEnabled { cancel(); return }
         #endif
+        voiceMatcherTask?.cancel()
+        voiceMatcherTask = nil
         permissionTimer?.invalidate()
         permissionTimer = nil
         shortcuts.stop()
@@ -230,10 +248,10 @@ import SpeakWayCore
         }
         guard !microphoneUnavailableInPreview else { return }
         let snapshot = settings
-        let personalReference: VoiceProfile?
+        let personalReference: CachedVoiceReference?
         if snapshot.onlyMyVoice {
             do {
-                guard let reference = try voiceSamples.reference(for: snapshot.locale) else {
+                guard let reference = try voiceReferenceCache.reference(for: voiceSamples, locale: snapshot.locale) else {
                     voice.reject(voiceSampleError.isEmpty
                         ? "Record a voice sample in Settings before using Only my voice."
                         : voiceSampleError)
@@ -271,12 +289,15 @@ import SpeakWayCore
         historyEntryID = recordingArchive?.id
         let speech: any SpeechSession
         if snapshot.onlyMyVoice {
-            guard let profile = personalReference else {
+            guard let cachedRef = personalReference else {
                 voice.reject("Record a voice sample in Settings before using Only my voice.")
                 showOverlay?(); return
             }
-            speech = PersonalSpeech(key: key, settings: snapshot, profile: profile, archive: recordingArchive,
-                                    mode: mode, usageStore: usage)
+            let activeVoiceprints = cachedVoiceprints?.sourceSamples == voiceSamples ? cachedVoiceprints : nil
+            speech = PersonalSpeech(key: key, settings: snapshot, profile: cachedRef.profile,
+                                    cachedReference: cachedRef, httpClient: speechHTTPClient,
+                                    localEngine: readyLocalEngine, voiceprints: activeVoiceprints,
+                                    archive: recordingArchive, mode: mode, usageStore: usage)
         } else {
             speech = LiveSpeech(key: key, settings: snapshot, archive: recordingArchive,
                                 usage: SpeechUsageMeter(store: usage, mode: mode, model: snapshot.transcriptionModel))
@@ -320,10 +341,13 @@ import SpeakWayCore
                 updatedSamples[sampleKind] = profile
                 try profileStore.save(updatedSamples)
                 voiceSamples = updatedSamples
+                voiceReferenceCache.invalidate()
+                cachedVoiceprints = nil
                 voiceSamplesUnreadable = false
                 settings.onlyMyVoice = true
                 voiceSampleError = ""
                 saveSettings()
+                prepareLocalVoiceMatcher()
                 completeVoiceEnrollment(id: id)
             } catch {
                 guard let self, voiceEnrollmentGeneration == id else { return }
@@ -353,10 +377,13 @@ import SpeakWayCore
             updatedSamples[kind] = nil
             try profileStore.save(updatedSamples)
             voiceSamples = updatedSamples
+            voiceReferenceCache.invalidate()
+            cachedVoiceprints = nil
             voiceSamplesUnreadable = false
             voiceSampleError = ""
             if updatedSamples.isEmpty { settings.onlyMyVoice = false }
             saveSettings()
+            if !updatedSamples.isEmpty && settings.onlyMyVoice { prepareLocalVoiceMatcher() }
         } catch {
             voiceSampleError = error.localizedDescription
         }
@@ -368,12 +395,68 @@ import SpeakWayCore
         do {
             try profileStore.delete()
             voiceSamples = VoiceSamples()
+            voiceReferenceCache.invalidate()
+            cachedVoiceprints = nil
             voiceSamplesUnreadable = false
             voiceSampleError = ""
             settings.onlyMyVoice = false
             saveSettings()
         } catch {
             voiceSampleError = error.localizedDescription
+        }
+    }
+
+    func prepareLocalVoiceMatcher() {
+        #if DEBUG
+        if OverlayPreview.isEnabled { return }
+        #endif
+        let samplesSnapshot = voiceSamples
+        if readyLocalEngine != nil && (samplesSnapshot.isEmpty || cachedVoiceprints?.sourceSamples == samplesSnapshot) {
+            voiceMatcherStatus = .ready
+            return
+        }
+        voiceMatcherTask?.cancel()
+        let store = voiceMatcherStore
+        let existingEngine = readyLocalEngine
+        let locale = settings.locale
+        let refCache = voiceReferenceCache
+        voiceMatcherTask = Task { [weak self] in
+            do {
+                let engine: WeSpeakerEngine
+                if let existingEngine {
+                    engine = existingEngine
+                } else {
+                    engine = try await store.prepare { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            self?.voiceMatcherStatus = status
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                let prints: EnrolledVoiceprints? = samplesSnapshot.isEmpty
+                    ? nil
+                    : try await EnrolledVoiceprints(samples: samplesSnapshot, engine: engine)
+                if !samplesSnapshot.isEmpty {
+                    // Warm the compressed fallback reference cache off the main thread too.
+                    _ = try? await Task.detached(priority: .utility) {
+                        try refCache.reference(for: samplesSnapshot, locale: locale)
+                    }.value
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.readyLocalEngine = engine
+                    if self.voiceSamples == samplesSnapshot {
+                        self.cachedVoiceprints = prints
+                    }
+                    self.voiceMatcherStatus = .ready
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    self?.voiceMatcherStatus = .failed(error.localizedDescription)
+                }
+            }
         }
     }
 

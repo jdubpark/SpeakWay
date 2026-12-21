@@ -4,6 +4,7 @@ import Combine
 import Speech
 import FoundationModels
 import AVFoundation
+import os
 import SpeakWayCore
 
 @main struct SpeakWayMain {
@@ -26,6 +27,13 @@ import SpeakWayCore
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
         #if DEBUG
+        if arguments.contains("--benchmark-voice-matching") {
+            Task { @MainActor in
+                await Self.runVoiceMatchingBenchmark()
+                exit(0)
+            }
+            return
+        }
         if arguments.contains("--benchmark-capture") {
             Task { @MainActor in
                 guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { exit(2) }
@@ -217,4 +225,100 @@ import SpeakWayCore
             } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
         }
     }
+
+    #if DEBUG
+    private static func runVoiceMatchingBenchmark() async {
+        func ms(_ start: ContinuousClock.Instant) -> Double {
+            let d = start.duration(to: .now)
+            return Double(d.components.seconds) * 1_000 + Double(d.components.attoseconds) / 1e15
+        }
+        func synth(_ voice: String, _ text: String) throws -> Data {
+            let wav = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+            defer { try? FileManager.default.removeItem(at: wav) }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            proc.arguments = ["-v", voice, "--file-format=WAVE", "--data-format=LEI16@24000", "-o", wav.path, text]
+            try proc.run(); proc.waitUntilExit()
+            let file = try AVAudioFile(forReading: wav, commonFormat: .pcmFormatInt16, interleaved: false)
+            let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+            try file.read(into: buf)
+            return Data(bytes: buf.int16ChannelData![0], count: Int(buf.frameLength) * 2)
+        }
+        do {
+            let samEnroll = try synth("Samantha", "Hello. It is a sunny day, so I will take a short walk and write down a few things I need from the market before lunch.")
+            let samSpeech = try synth("Samantha", "We have a design review this afternoon. Please bring the updated latency numbers and check the test results.")
+            let danielSpeech = try synth("Daniel", "Hey everyone, let us grab coffee downstairs in five minutes if you are free right now.")
+            let yunaKo = try synth("Yuna", "안녕하세요. 오늘은 날씨가 맑아서 잠깐 산책하려고 해요. 돌아오면 커피 한 잔 마시고 메모를 읽어 볼게요.")
+            var samples = VoiceSamples()
+            samples[.english] = try VoiceProfile(pcm: Data(samEnroll.prefix(8 * 24_000 * 2)))
+            samples[.korean] = try VoiceProfile(pcm: Data(yunaKo.prefix(8 * 24_000 * 2)))
+
+            let refCache = VoiceReferenceCache()
+            let tRefCold = ContinuousClock.now
+            let cachedRef = try refCache.reference(for: samples, locale: "ko-en")!
+            let refColdMs = ms(tRefCold)
+            let tRefWarm = ContinuousClock.now
+            _ = try refCache.reference(for: samples, locale: "ko-en")
+            let refWarmMs = ms(tRefWarm)
+
+            let padded = Data(count: 36_000 * 2) + samSpeech + Data(count: 36_000 * 2)
+            let tPrep = ContinuousClock.now
+            let upload = try await SpeakerTranscription.match(cachedRef.profile).prepare(
+                pcm: padded, key: "sk-bench", locale: "ko-en", cachedReference: cachedRef)
+            let prepMs = ms(tPrep)
+
+            // Streaming AcousticMonitor: measure post-stop finish latency after streaming chunks during capture.
+            let monitor = AcousticMonitor()
+            for start in stride(from: 0, to: samSpeech.count, by: 4_096) {
+                monitor.append(pcm24k: samSpeech[start..<min(start + 4_096, samSpeech.count)])
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            let tAcousticFinish = ContinuousClock.now
+            let acousticVerdict = await monitor.finish()
+            let acousticFinishMs = ms(tAcousticFinish)
+
+            let playback = SystemAudioPlayback.current()
+            print("Voice matching benchmark (current build):")
+            print(String(format: "  PlaybackContext:                     active=%@ headphones=%@ mayLeak=%@", "\(playback.isOutputActive)", "\(playback.isHeadphones)", "\(playback.mayLeakIntoMicrophone)"))
+            print(String(format: "  VoiceReferenceCache (cold / warm):   %.2f ms / %.3f ms", refColdMs, refWarmMs))
+            print(String(format: "  SpeakerTranscription.prepare(10.1s): %.1f ms  httpBody=%d B  sentPCMBytes=%d B", prepMs, upload.request.httpBody?.count ?? 0, upload.sentPCMBytes))
+            print(String(format: "  AcousticMonitor streaming finish:    %.1f ms  verdict=%@", acousticFinishMs, "\(acousticVerdict)"))
+
+            let store = VoiceMatcherModelStore()
+            let tModel = ContinuousClock.now
+            let engine = try await store.prepare()
+            let modelMs = ms(tModel)
+            let prints = try await EnrolledVoiceprints(samples: samples, engine: engine)
+            let sam16 = AudioResampler.pcm24kInt16To16kFloat(samSpeech)
+            _ = try await engine.embedding(for16kHz: Array(sam16.prefix(48_000)))
+            var windowTimes: [Double] = []
+            for _ in 0..<10 {
+                let tw = ContinuousClock.now
+                _ = try await engine.embedding(for16kHz: Array(sam16.prefix(48_000)))
+                windowTimes.append(ms(tw))
+            }
+            windowTimes.sort()
+
+            // Interleaved noisy turn: [Daniel] [pause] [Samantha] [pause] [Daniel]
+            let mixed = danielSpeech + Data(count: 24_000) + samSpeech + Data(count: 24_000) + danielSpeech
+            let emitted = OSAllocatedUnfairLock(initialState: 0)
+            let gate = LocalSpeakerGate(engine: engine, voiceprints: prints) { chunk in
+                emitted.withLock { $0 += chunk.count }
+            }
+            for start in stride(from: 0, to: mixed.count, by: 4_096) {
+                await gate.append(pcm24k: mixed[start..<min(start + 4_096, mixed.count)])
+            }
+            let tGateFinish = ContinuousClock.now
+            let outcome = await gate.finish()
+            let gateFinishMs = ms(tGateFinish)
+
+            print(String(format: "  WeSpeaker CoreML prepare:            %.0f ms", modelMs))
+            print(String(format: "  WeSpeaker ANE 3s window (median):    %.2f ms (min %.2f ms)", windowTimes[5], windowTimes[0]))
+            print(String(format: "  LocalSpeakerGate finish tail:        %.1f ms  emitted=%d B / %d B  outcome=%@", gateFinishMs, emitted.withLock { $0 }, mixed.count, "\(outcome)"))
+        } catch {
+            fputs("Benchmark failed: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+    #endif
 }

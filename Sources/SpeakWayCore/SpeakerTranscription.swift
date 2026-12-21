@@ -13,7 +13,6 @@ public enum SpeakerTranscription: Sendable {
     public static let retirementDateISO8601 = "2027-02-26"
     public static let speakerName = "me"
     public static let endpoint = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
-    private static let maxPCMBytes = 24_000 * 2 * 310
     private static let maxFileBytes = 25_000_000
 
     public struct Result: Equatable, Sendable {
@@ -64,14 +63,12 @@ public enum SpeakerTranscription: Sendable {
         }
     }
 
-    @concurrent public func prepare(pcm: Data, key: String, locale: String) async throws -> Upload {
+    @concurrent public func prepare(pcm: Data, key: String, locale: String,
+                                    cachedReference: CachedVoiceReference? = nil) async throws -> Upload {
         try Task.checkCancellation()
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else { throw SpeakWayError.message("Add your OpenAI API key in Settings.") }
-        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= Self.maxPCMBytes else {
-            throw SpeakWayError.message("Recording must be non-empty 24 kHz mono audio and no longer than 310 seconds.")
-        }
-        let recording = try LosslessUploadAudio(pcm: pcm)
+        let recording = try UploadAudio(pcm: pcm, trimSilence: true)
         guard recording.data.count <= Self.maxFileBytes else { throw SpeakWayError.message("This recording exceeds OpenAI’s 25 MB file limit.") }
 
         let boundary = "SpeakWay-\(UUID().uuidString)"
@@ -80,18 +77,23 @@ public enum SpeakerTranscription: Sendable {
             body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)
         }
         field("model", modelName)
-        var sentPCMBytes = pcm.count
+        var sentPCMBytes = recording.effectivePCMBytes
         switch self {
         case .match(let profile):
-            let reference = try LosslessUploadAudio(pcm: profile.pcm)
+            let reference: CachedVoiceReference
+            if let cachedReference, cachedReference.profile == profile {
+                reference = cachedReference
+            } else {
+                reference = try CachedVoiceReference(profile: profile)
+            }
             field("response_format", "diarized_json")
             // Short recordings fit in a single block without server-side voice activity detection.
-            if pcm.count > 30 * VoiceProfile.sampleRate * MemoryLayout<Int16>.size {
+            if recording.effectivePCMBytes > 30 * VoiceProfile.sampleRate * MemoryLayout<Int16>.size {
                 field("chunking_strategy", "auto")
             }
             field("known_speaker_names[]", Self.speakerName)
-            field("known_speaker_references[]", "data:\(reference.mediaType);base64,\(reference.data.base64EncodedString())")
-            sentPCMBytes += profile.pcm.count
+            field("known_speaker_references[]", reference.dataURL)
+            sentPCMBytes += reference.pcmBytes
         case .quietRoom:
             field("response_format", "json")
             if locale == "ko-en" {

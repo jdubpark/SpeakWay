@@ -55,10 +55,14 @@ struct VoiceProfileView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Text("English prefers the English sample; Korean prefers the Korean sample. Korean + English and Auto combine both language samples when both are saved. If a language sample is missing, an existing sample or the other language sample may be used.")
+            if !model.voiceSamples.isEmpty || model.settings.onlyMyVoice {
+                onDeviceMatcherStatus
+            }
+
+            Text("English prefers the English sample; Korean prefers the Korean sample. Korean + English and Auto match against every saved language sample on this Mac and combine both when cloud fallback runs.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            Text("When SpeakWay matches voices, it sends your recording and the selected sample to OpenAI after you finish. It keeps words labeled as yours and skips overlapping speakers. Matching can make mistakes.")
+            Text("When the on-device voice matcher is ready, SpeakWay verifies your voice on Apple Silicon and streams only your verified speech to OpenAI. If on-device verification is downloading or inconclusive, it falls back to OpenAI speaker matching with your sample.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             if model.settings.saveHistory {
@@ -123,6 +127,38 @@ struct VoiceProfileView: View {
                     .disabled(mutationsDisabled || sample == nil)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var onDeviceMatcherStatus: some View {
+        switch model.voiceMatcherStatus {
+        case .ready:
+            Label("On-device voice matcher ready (Apple Neural Engine).", systemImage: "checkmark.shield.fill")
+                .font(.caption).foregroundStyle(.secondary)
+        case .downloading:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Downloading on-device voice matcher (55 MB, one time)…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        case .compiling:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Optimizing on-device voice matcher for this Mac…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            HStack(spacing: 8) {
+                Label("On-device voice matcher unavailable: \(message)", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Retry") { model.prepareLocalVoiceMatcher() }
+                    .controlSize(.small)
+            }
+        case .notDownloaded:
+            Label("On-device voice matcher will download when Only my voice is enabled.", systemImage: "arrow.down.circle")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 

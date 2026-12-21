@@ -133,9 +133,9 @@ public struct Settings: Codable, Equatable {
     public var privacySummary: String {
         let audio: String
         if onlyMyVoice && adaptiveVoiceMatching {
-            audio = "Your recording goes to OpenAI after you finish. Your voice sample is included when speaker matching is needed."
+            audio = "When on-device voice matching is ready, only verified speech streams to OpenAI; otherwise audio is checked on this Mac after you finish and clean speech skips cloud matching (another person speaking clearly may pass)."
         } else if onlyMyVoice {
-            audio = "Your voice sample and recording are sent to OpenAI after you finish speaking."
+            audio = "When on-device voice matching is ready, only verified speech streams to OpenAI. Otherwise your recording and voice sample go to OpenAI after you finish."
         } else {
             audio = speechProvider == .local ? "Audio stays on your Mac." : "Audio streams to \(speechProvider == .openAI ? "OpenAI" : "Cartesia") while you speak."
         }

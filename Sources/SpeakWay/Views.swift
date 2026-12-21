@@ -262,9 +262,13 @@ struct SettingsView: View {
                     Text("Korean + English lets you switch languages in the same recording. Dictation keeps Korean in Hangul and English in English.")
                         .font(.caption).foregroundStyle(.secondary)
                     if model.settings.onlyMyVoice {
-                        LabeledContent("Speaker matching", value: SpeakerTranscription.model)
+                        LabeledContent("Speech model", value: model.localVoiceMatcherReady
+                                       ? "\(model.settings.transcriptionModel) (on-device gate)"
+                                       : SpeakerTranscription.model)
                             .accessibilityIdentifier("effectiveSpeechModel")
-                        Text("Audio stays on this Mac until you finish the recording.")
+                        Text(model.localVoiceMatcherReady
+                             ? "Only audio verified as your voice on this Mac streams to OpenAI."
+                             : "Audio stays on this Mac until you finish while the on-device matcher is unavailable.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         TextField("Speech model", text: $model.settings.transcriptionModel)
@@ -281,7 +285,9 @@ struct SettingsView: View {
                             Text("Adaptive").tag(true)
                         }
                         if model.settings.adaptiveVoiceMatching {
-                            Text("Clean speech skips voice matching. SpeakWay uses your sample when it detects interference or is unsure. Another person speaking clearly can be transcribed.")
+                            Text(model.localVoiceMatcherReady
+                                 ? "Uses relaxed on-device voice verification in quiet rooms and tightens automatically when speaker playback or competing vocal noise appears."
+                                 : "Monitors background sound while you record. While on-device verification is unavailable, clean speech skips cloud matching and another person speaking clearly can be transcribed.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
