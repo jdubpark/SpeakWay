@@ -17,7 +17,7 @@ struct WorkspaceView: View {
             sidebar
             Divider()
             if model.showingUsage { UsageView(store: model.usage) }
-            else if model.showingHistory { HistoryView(revision: model.historyRevision) }
+            else if model.showingHistory { HistoryView(revision: model.historyRevision, player: model.historyPlayer, canPlay: !voice.busy && !model.voiceEnrollmentBusy) }
             else if model.showingSettings { SettingsView(model: model, voice: voice) }
             else { workspace }
         }
@@ -51,10 +51,13 @@ struct WorkspaceView: View {
             Spacer()
             VStack(alignment: .leading, spacing: 9) {
                 ForEach(VoiceMode.allCases) { mode in
-                    HStack { Text(mode.title); Spacer(); Text(mode.shortcut).font(.system(size: 11, weight: .medium, design: .monospaced)) }
+                    HStack(spacing: 4) {
+                        Text(mode.title); Spacer(minLength: 0)
+                        Text(mode.shortcut).font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                    }
                 }
                 Text("Press fn or the right Option key again to send").font(.caption).padding(.top, 3)
-            }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 5)
+            }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 2)
             Divider()
             Button { model.openUsage() } label: {
                 Label("API Usage", systemImage: "chart.bar").frame(maxWidth: .infinity, alignment: .leading)
@@ -183,7 +186,8 @@ struct WorkspaceView: View {
     private func resultView(_ result: TextResult) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("\(voice.mode == .ask ? "Answer" : voice.mode == .translate ? "Translation" : "Ready to use")", systemImage: "checkmark.circle")
+                Label(voice.speechNote != nil ? "Review transcription" : voice.mode == .ask ? "Answer" : voice.mode == .translate ? "Translation" : "Ready to use",
+                      systemImage: voice.speechNote != nil ? "exclamationmark.circle" : "checkmark.circle")
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(speakBlue)
                 Spacer()
                 if voice.mode == .dictate { Button("Edit", systemImage: "pencil") { model.beginResultEditing() } }
@@ -250,6 +254,31 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Settings").font(.system(size: 28, weight: .semibold)).padding(.horizontal, 30).padding(.top, 30)
             Form {
+                Section("OpenAI API key") {
+                    // Grouped forms render the title as a row label, so the hint must be the prompt or the empty field is invisible.
+                    SecureField("API key", text: $newKey, prompt: Text(model.savedKeys.contains(.openAI) ? "Replace saved key" : "Paste your OpenAI API key"))
+                        .textContentType(.password)
+                    HStack {
+                        Button("Save to Keychain") { saveKey(newKey) }.disabled(newKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if model.savedKeys.contains(.openAI) { Button("Remove key", role: .destructive) { saveKey("") } }
+                        Spacer()
+                        Text(model.savedKeys.contains(.openAI) ? "Key saved" : "No key saved").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !keyStatus.isEmpty { Text(keyStatus).font(.caption) }
+                    Link("Get an OpenAI API key", destination: CredentialProvider.openAI.keyURL)
+                }
+                Section("Mac permissions & shortcuts") {
+                    LabeledContent("Accessibility", value: model.accessibilityReady ? "Allowed" : "Required for selected text and insertion")
+                    LabeledContent("Fn shortcuts", value: model.shortcutReady ? "Connected" : "Permission required")
+                    HStack {
+                        Button("Enable permissions") { model.requestPermissions() }
+                        Button("Keyboard settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!) }
+                    }
+                    Text(model.systemFnActionSuppressed
+                         ? "SpeakWay temporarily disables the macOS Globe-key action while Fn shortcuts are connected and restores your previous setting when it quits. Fn starts Dictate, and a plain tap of the right Option key does too. Fn + Shift starts Translate, Fn + Space starts Ask. Fn or the right Option key again sends. Holding the right Option key with another key still types that character. Escape cancels."
+                         : "If Fn also changes languages or opens emoji or dictation, set ‘Press Globe key to’ to ‘Do Nothing’ in Keyboard settings. Fn starts Dictate, and a plain tap of the right Option key does too. Fn + Shift starts Translate, Fn + Space starts Ask. Fn or the right Option key again sends. Holding the right Option key with another key still types that character. Escape cancels.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("Speech recognition") {
                     LabeledContent("Provider", value: "OpenAI")
                     Picker("Spoken languages", selection: $model.settings.locale) {
@@ -261,14 +290,18 @@ struct SettingsView: View {
                     }
                     Text("Korean + English lets you switch languages in the same recording. Dictation keeps Korean in Hangul and English in English.")
                         .font(.caption).foregroundStyle(.secondary)
+                    TextField("Names and terms", text: $model.settings.namesAndTerms, axis: .vertical)
+                        .lineLimit(1...4)
+                    Text("Names, products and words that are often misspelled, separated by commas. SpeakWay sends them to OpenAI with your speech, and with your dictation to the service that cleans it up.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     if model.settings.onlyMyVoice {
                         LabeledContent("Speech model", value: model.localVoiceMatcherReady
                                        ? "\(model.settings.transcriptionModel) (on-device gate)"
                                        : SpeakerTranscription.model)
                             .accessibilityIdentifier("effectiveSpeechModel")
                         Text(model.localVoiceMatcherReady
-                             ? "Only audio verified as your voice on this Mac streams to OpenAI."
-                             : "Audio stays on this Mac until you finish while the on-device matcher is unavailable.")
+                             ? "While you speak, only speech that this Mac verifies as yours goes to OpenAI. If some speech is still unclear when you finish, the whole recording and your voice sample go to OpenAI to find your words."
+                             : "Audio stays on this Mac until you finish. The recording then goes to OpenAI, with your voice sample when voice matching is needed.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         TextField("Speech model", text: $model.settings.transcriptionModel)
@@ -328,24 +361,19 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Text("cmux receives the final corrected text when you finish, as one line to avoid submitting a command. Edit the result afterward, or Copy to keep line breaks.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Copy the result when it is not inserted", isOn: $model.settings.copyWhenNotInserted)
+                    Text("Puts a dictation on the clipboard when SpeakWay cannot insert it or only shows it, and every answer and translation when it is ready. It replaces what you copied before.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Sounds") {
+                    Toggle("Play a sound when recording starts, ends or fails", isOn: $model.settings.cueSounds)
+                    Text("A short sound tells you that SpeakWay is listening, that the recording ended, or that a turn failed, without looking at the popover. Through speakers, the start sound can reach the microphone.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("API usage") {
                     Button("View costs and usage", systemImage: "chart.bar") { model.openUsage() }
                     Text("Estimates in USD for requests made by this app, including speech, text processing, and Ask web searches. Usage metadata is saved even when local history is off.")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("OpenAI API key") {
-                    // Grouped forms render the title as a row label, so the hint must be the prompt or the empty field is invisible.
-                    SecureField("API key", text: $newKey, prompt: Text(model.savedKeys.contains(.openAI) ? "Replace saved key" : "Paste your OpenAI API key"))
-                        .textContentType(.password)
-                    HStack {
-                        Button("Save to Keychain") { saveKey(newKey) }.disabled(newKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if model.savedKeys.contains(.openAI) { Button("Remove key", role: .destructive) { saveKey("") } }
-                        Spacer()
-                        Text(model.savedKeys.contains(.openAI) ? "Key saved" : "No key saved").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if !keyStatus.isEmpty { Text(keyStatus).font(.caption) }
-                    Link("Get an OpenAI API key", destination: CredentialProvider.openAI.keyURL)
                 }
                 Section("DeepSeek fallback key") {
                     SecureField("API key", text: $newFallbackKey, prompt: Text(model.savedKeys.contains(.deepSeek) ? "Replace saved key" : "Paste your DeepSeek API key"))
@@ -357,35 +385,32 @@ struct SettingsView: View {
                         Text(model.savedKeys.contains(.deepSeek) ? "Key saved" : "No key saved").font(.caption).foregroundStyle(.secondary)
                     }
                     if !fallbackKeyStatus.isEmpty { Text(fallbackKeyStatus).font(.caption) }
-                    Text("Optional. When OpenAI rejects a request or does not accept it within 5 seconds, SpeakWay shows “Switching to DeepSeek V4.1 Flash…” and sends your transcript and selected text to DeepSeek V4.1 Flash (deepseek-flash) instead and labels that result. Ask then answers without web search. DeepSeek bills that usage and applies its own data policies.")
+                    Text("Optional. When OpenAI rejects a request or does not accept it within 5 seconds, SpeakWay shows “Switching to DeepSeek V4.1 Flash…” and sends the same text to DeepSeek V4.1 Flash (deepseek-flash) instead: your transcript, names and terms, selected text, and any transcription you added as context. The result is labeled. Ask then answers without web search. DeepSeek bills that usage and applies its own data policies.")
                         .font(.caption).foregroundStyle(.secondary)
                     Link("Get a DeepSeek API key", destination: CredentialProvider.deepSeek.keyURL)
                 }
-                Section("Mac permissions & shortcuts") {
-                    LabeledContent("Accessibility", value: model.accessibilityReady ? "Allowed" : "Required for selected text and insertion")
-                    LabeledContent("Fn shortcuts", value: model.shortcutReady ? "Connected" : "Permission required")
-                    HStack {
-                        Button("Enable permissions") { model.requestPermissions() }
-                        Button("Keyboard settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!) }
-                    }
-                    Text(model.systemFnActionSuppressed
-                         ? "SpeakWay temporarily disables the macOS Globe-key action while Fn shortcuts are connected and restores your previous setting when it quits. Fn starts Dictate, and a plain tap of the right Option key does too. Fn + Shift starts Translate, Fn + Space starts Ask. Fn or the right Option key again sends. Holding the right Option key with another key still types that character. Escape cancels."
-                         : "If Fn also changes languages or opens emoji or dictation, set ‘Press Globe key to’ to ‘Do Nothing’ in Keyboard settings. Fn starts Dictate, and a plain tap of the right Option key does too. Fn + Shift starts Translate, Fn + Space starts Ask. Fn or the right Option key again sends. Holding the right Option key with another key still types that character. Escape cancels.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
                 Section("Local history") {
                     Toggle("Save recordings and transcripts on this Mac", isOn: $model.settings.saveHistory)
-                    Text("Corrected text, raw transcription, and audio save in the background after a turn. Cancelled recordings are discarded. Files stay until you remove them from the history folder; turning this off affects future recordings.")
+                    Text("Corrected text, raw transcription, and audio save in the background after a turn. Cancelled recordings are discarded. Recordings stay until you move them to the Trash in History; turning this off affects future recordings.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("View history", systemImage: "clock") { model.openHistory() }
                     Text("OpenAI applies its own retention policies; store:false is requested for text responses. Source previews contact the cited websites after an Ask result appears.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("About") {
+                    LabeledContent("Build", value: Self.build).textSelection(.enabled)
                 }
             }.formStyle(.grouped).disabled(voice.busy)
         }.frame(maxWidth: .infinity)
             .onChange(of: model.settings) { _, _ in model.saveSettings() }
             .onDisappear { model.cancelVoiceEnrollment() }
     }
+    /// Stamped by scripts/build.sh.
+    private static let build: String = {
+        let info = Bundle.main.infoDictionary
+        guard let commit = info?["SpeakWayCommit"] as? String, let date = info?["SpeakWayBuildDate"] as? String else { return "Unknown" }
+        return "\(commit), \(date)"
+    }()
     private func saveKey(_ value: String, for provider: CredentialProvider = .openAI) {
         var status = ""
         do { try model.saveKey(value, for: provider); status = value.isEmpty ? "Key removed." : "Saved securely in Keychain." }

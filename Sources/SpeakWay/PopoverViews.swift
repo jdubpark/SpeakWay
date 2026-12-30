@@ -61,9 +61,12 @@ struct OverlayView: View {
                 Image(systemName: "mic.fill").font(.system(size: 17)).foregroundStyle(speakBlue)
                     .accessibilityHidden(true)
             } else { ProgressView().controlSize(.small).frame(width: 20) }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(captureTitle).font(.system(size: 13, weight: .semibold))
-                Text(captureDetail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            Group {
+                if voice.phase == .listening, let since = voice.listeningSince {
+                    TimelineView(.periodic(from: since, by: 1)) { context in
+                        captureText(recorded: context.date.timeIntervalSince(since))
+                    }
+                } else { captureText(recorded: nil) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if voice.phase == .listening {
@@ -84,10 +87,33 @@ struct OverlayView: View {
         .help(voice.phase == .listening
               ? model.settings.onlyMyVoice
                 ? model.localVoiceMatcherReady
-                    ? "Only speech verified as your voice on this Mac streams to OpenAI. Your voice sample is sent only if cloud matching is needed. Press fn or the right Option key to finish, or Escape to cancel."
-                    : "Audio stays on this Mac until you finish. Your voice sample goes to OpenAI when cloud matching is used. Press fn or the right Option key to finish, or Escape to cancel."
+                    ? "While you speak, only speech verified as yours goes to OpenAI. If some is unclear, the whole recording and your voice sample go there when you finish. Press fn or the right Option key to finish, or Escape to cancel."
+                    : "Audio stays on this Mac until you finish. The recording then goes to OpenAI, with your voice sample when voice matching is needed. Press fn or the right Option key to finish, or Escape to cancel."
                 : "Audio streams to OpenAI. Press fn or the right Option key to finish, or Escape to cancel."
               : captureDetail)
+    }
+
+    /// Shows how long the recording has run. In its last 30 seconds it counts down to the automatic stop.
+    private func captureText(recorded: TimeInterval?) -> some View {
+        let left = recorded.map { Double(voice.recordingLimit.components.seconds) - $0 }
+        let ending = left.map { $0 <= 30 } ?? false
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(captureTitle).font(.system(size: 13, weight: .semibold))
+                if let recorded {
+                    Text(Self.clock(recorded)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary)
+                        .accessibilityLabel("Recording time \(Self.clock(recorded))")
+                }
+            }
+            Text(ending ? "Stops and sends in \(Self.clock(left ?? 0))" : captureDetail)
+                .font(.system(size: 11, weight: ending ? .semibold : .regular))
+                .foregroundStyle(ending ? .primary : .secondary).lineLimit(1)
+        }
+    }
+
+    private static func clock(_ seconds: TimeInterval) -> String {
+        let whole = max(0, Int(seconds.rounded(.down)))
+        return "\(whole / 60):" + String(format: "%02d", whole % 60)
     }
 
     private var captureTitle: String {
@@ -102,6 +128,7 @@ struct OverlayView: View {
         switch voice.phase {
         case .preparing: return "Starting microphone"
         case .listening:
+            if voice.liveTextStopped { return "Connection stopped · still recording" }
             if model.terminalDeliveryPending { return "cmux · final text" }
             if model.settings.onlyMyVoice { return "Only my voice · fn or right ⌥" }
             switch voice.liveDictationStatus {
@@ -203,12 +230,6 @@ struct OverlayView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     ResultContentView(result: result, mode: voice.mode)
-                    if let note = result.note {
-                        Label(note, systemImage: "arrow.triangle.branch")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("fallbackNote")
-                    }
                     if !voice.transcript.isEmpty {
                         DisclosureGroup("Raw transcription") {
                             VStack(alignment: .leading, spacing: 10) {
@@ -228,7 +249,7 @@ struct OverlayView: View {
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 Label(model.delivery.isEmpty ? "Ready to copy" : model.delivery,
-                      systemImage: model.delivery.hasPrefix("Inserted") || model.delivery == "Copied" ? "checkmark.circle" : "text.bubble")
+                      systemImage: model.delivery.hasPrefix("Inserted") || model.delivery.hasPrefix("Copied") ? "checkmark.circle" : "text.bubble")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 12) {
@@ -263,12 +284,19 @@ struct OverlayView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(error).font(.callout).textSelection(.enabled)
+                    if voice.canRetry {
+                        // What Try again sends besides the recording.
+                        if !voice.selection.isEmpty {
+                            TranscriptionContextView(title: "Selected text", text: voice.selection, use: "Included when you try again.", clear: model.clearContext)
+                        } else if !voice.preContext.isEmpty {
+                            TranscriptionContextView(text: voice.preContext, use: "Included when you try again.", clear: model.clearContext)
+                        }
+                    } else if !model.pendingContext.preContext.isEmpty {
+                        TranscriptionContextView(text: model.pendingContext.preContext, clear: model.clearContext)
+                    }
                     if !voice.transcript.isEmpty {
                         Text("Captured speech").font(.caption).foregroundStyle(.secondary)
                         Text(voice.transcript).font(.callout).textSelection(.enabled)
-                    }
-                    if !model.pendingContext.preContext.isEmpty {
-                        TranscriptionContextView(text: model.pendingContext.preContext, clear: model.clearContext)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -276,7 +304,13 @@ struct OverlayView: View {
                 if !model.savedKeys.contains(.openAI) {
                     Button("Open Settings") { model.openSettings() }.buttonStyle(.borderedProminent).tint(actionBlue)
                 } else {
-                    Button("Try again") { model.start() }.buttonStyle(.borderedProminent).tint(actionBlue)
+                    if voice.canRetry {
+                        Button(model.tryAgainTitle) { model.retry() }.buttonStyle(.borderedProminent).tint(actionBlue)
+                            .help("Transcribe the same recording again with your current settings")
+                        Button("Record again") { model.start() }
+                    } else {
+                        Button("Record again") { model.start() }.buttonStyle(.borderedProminent).tint(actionBlue)
+                    }
                     if model.mode != .dictate {
                         Button("Use clipboard") { model.useClipboard() }
                     }
@@ -316,13 +350,16 @@ struct OverlayView: View {
 }
 
 struct TranscriptionContextView: View {
+    var title = "Transcription context"
     let text: String
+    /// When the text is included. By default this depends on whether it can still be cleared.
+    var use: String?
     var clear: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Transcription context", systemImage: "text.bubble")
+                Label(title, systemImage: "text.bubble")
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                 Spacer()
                 if let clear {
@@ -331,7 +368,7 @@ struct TranscriptionContextView: View {
             }
             Text(RichTextDocument(text).plainText).font(.callout).lineLimit(3).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(clear == nil ? "Included in this recording." : "Included in your next recording only.")
+            Text(use ?? (clear == nil ? "Included in this recording." : "Included in your next recording only."))
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(14).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }

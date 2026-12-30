@@ -110,7 +110,7 @@ struct UsageView: View {
         if let tokens = record.tokens {
             return "\(tokens.input) in · \(tokens.cached) cached · \(tokens.cacheWrite) cache write · \(tokens.output) out · \(record.searchCalls ?? 0) \(record.searchCalls == 1 ? "search" : "searches")"
         }
-        return "No usage receipt available"
+        return record.hasUnknownCost ? "No usage receipt available" : "Refused by the provider · not billed"
     }
 
     private static func money(_ value: Decimal) -> String {

@@ -162,6 +162,15 @@ private func tone(frames: Int, amplitude: Double = 8_000, frequency: Double = 90
     #expect(!PlaybackContext(isOutputActive: false, isHeadphones: true).mayLeakIntoMicrophone)
 }
 
+@Test func aSoundProcessWhoseStateCannotBeReadCountsAsPlayback() {
+    let own: SystemAudioPlayback.AudioProcess = (pid: 7, runsOutput: 1), silent: SystemAudioPlayback.AudioProcess = (pid: 8, runsOutput: 0)
+    #expect(!SystemAudioPlayback.mayPlay([own, silent], besides: 7))
+    #expect(SystemAudioPlayback.mayPlay([own, silent, (pid: 9, runsOutput: 1)], besides: 7))
+    #expect(SystemAudioPlayback.mayPlay([own, silent, (pid: 9, runsOutput: nil)], besides: 7))
+    #expect(SystemAudioPlayback.mayPlay([silent, (pid: nil, runsOutput: 1)], besides: 7))
+    #expect(SystemAudioPlayback.mayPlay(nil, besides: 7))
+}
+
 @Test func insufficientAcousticEvidenceRequiresVoiceMatching() async {
     for data in [Data(), Data(repeating: 0, count: 48_000), Data(repeating: 5, count: 9_600)] {
         #expect(await QuietRoomAnalysis.analyze(pcm: data) == .insufficientEvidence)

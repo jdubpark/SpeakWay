@@ -3,10 +3,8 @@ import Foundation
 /// Pure routing decision for protected (`Only my voice`) turns.
 /// Keeps all fail-closed invariants in `SpeakWayCore` where the full matrix is tested.
 public enum ProtectedSpeechAction: Equatable, Sendable {
-    /// Commit the already-streamed live WebSocket that received only verified speech.
-    case finishGatedLiveStream
-    /// Upload only the locally verified PCM to `gpt-transcribe` when the live WebSocket failed.
-    case transcribeVerifiedPCMOverHTTP
+    /// Transcribe only the locally verified speech, which the live WebSocket already has.
+    case transcribeVerified
     /// Upload the full recording and voice reference to `gpt-4o-transcribe-diarize`.
     case cloudSpeakerMatch(reason: String)
     /// Upload the recording to `gpt-transcribe` without a reference (batch Adaptive fallback only).
@@ -19,7 +17,6 @@ public enum ProtectedSpeechRouting: Sendable {
     public static let minimumVerifiedBytes = 4_800 // 100 ms at 24 kHz mono PCM16
 
     public static func decideForLocalGate(outcome: LocalSpeakerGate.GateOutcome,
-                                          streamHealthy: Bool,
                                           verifiedPCMBytes: Int) -> ProtectedSpeechAction {
         switch outcome {
         case .verified(let verifiedBytes, _, _, let hasAmbiguousSpeech, _):
@@ -31,7 +28,7 @@ public enum ProtectedSpeechRouting: Sendable {
             guard availableBytes >= minimumVerifiedBytes else {
                 return .rejectUnmatched
             }
-            return streamHealthy ? .finishGatedLiveStream : .transcribeVerifiedPCMOverHTTP
+            return .transcribeVerified
 
         case .ambiguousNeedsCloudMatch(let reason, _):
             return .cloudSpeakerMatch(reason: reason)

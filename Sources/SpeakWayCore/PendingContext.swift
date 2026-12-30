@@ -3,9 +3,11 @@ import Foundation
 /// A deliberate context choice survives setup errors and is consumed only when
 /// a context-using recording actually starts listening. Clear is different from
 /// never choosing context: it must suppress the automatic external selection.
-public struct PendingContext {
+public struct PendingContext: Identifiable {
     private enum Choice { case automatic, excluded, clipboard(String), transcription(String) }
-    private var choice: Choice = .automatic
+    private var choice: Choice = .automatic { didSet { id = UUID() } }
+    /// Tells this choice from every other one, so that only what sends it can use it up.
+    public private(set) var id = UUID()
     public init() {}
 
     public mutating func useClipboard(_ text: String) { choice = .clipboard(text) }

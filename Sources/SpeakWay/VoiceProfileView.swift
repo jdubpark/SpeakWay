@@ -62,7 +62,7 @@ struct VoiceProfileView: View {
             Text("English prefers the English sample; Korean prefers the Korean sample. Korean + English and Auto match against every saved language sample on this Mac and combine both when cloud fallback runs.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            Text("When the on-device voice matcher is ready, SpeakWay verifies your voice on Apple Silicon and streams only your verified speech to OpenAI. If on-device verification is downloading or inconclusive, it falls back to OpenAI speaker matching with your sample.")
+            Text("When the on-device voice matcher is ready, SpeakWay verifies your voice on Apple Silicon and streams only your verified speech to OpenAI. If the matcher is still downloading, or cannot decide on some of your speech, the whole recording and your sample go to OpenAI for matching.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             if model.settings.saveHistory {

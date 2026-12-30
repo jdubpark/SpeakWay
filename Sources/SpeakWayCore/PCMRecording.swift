@@ -1,32 +1,40 @@
 import Foundation
-import SpeakWayCore
 
-enum PCMAppendResult: Equatable {
+public enum PCMAppendResult: Equatable {
     case appended
     case limitReached
     case overflow
     case closed
 }
 
-/// A bounded PCM sink that allocates its storage before capture starts. Appends
-/// copy the small audio callback payload into that storage without growing Data.
-final class PCMRecording: @unchecked Sendable {
+/// The captured audio of one turn, on this Mac only. No network object owns it, so it survives any failed attempt.
+/// It allocates its storage before capture starts. Appends copy the small audio callback
+/// payload into that storage without growing Data.
+public final class PCMRecording: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: Data
     private var byteCount = 0
     private var closed = false
     private var overflowed = false
+    private var mayHoldPlayback = true
 
     let maxBytes: Int
 
-    init(maxBytes: Int) {
+    /// The default holds the longest turn, with ten seconds to spare.
+    public init(maxBytes: Int = VoiceProfile.sampleRate * 2 * 310) {
         precondition(maxBytes > 0 && maxBytes.isMultiple(of: 2))
         self.maxBytes = maxBytes
         storage = Data(count: maxBytes)
     }
 
+    /// Speaker playback may have reached the microphone. True until a check of the output says otherwise.
+    public var playbackMayLeak: Bool {
+        get { lock.withLock { mayHoldPlayback } }
+        set { lock.withLock { mayHoldPlayback = newValue } }
+    }
+
     @discardableResult
-    func append(_ bytes: UnsafeRawBufferPointer, truncateAtLimit: Bool = false) -> PCMAppendResult {
+    public func append(_ bytes: UnsafeRawBufferPointer, truncateAtLimit: Bool = false) -> PCMAppendResult {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return .closed }
@@ -49,7 +57,13 @@ final class PCMRecording: @unchecked Sendable {
         return .appended
     }
 
-    func snapshot() throws -> Data {
+    public var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return byteCount
+    }
+
+    public func snapshot() throws -> Data {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { throw CancellationError() }
@@ -60,14 +74,13 @@ final class PCMRecording: @unchecked Sendable {
         return Data(storage.prefix(byteCount))
     }
 
-    func discard() {
+    public func discard() {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return }
         closed = true
-        _ = storage.withUnsafeMutableBytes { bytes in
-            bytes.initializeMemory(as: UInt8.self, repeating: 0)
-        }
+        storage.resetBytes(in: 0..<byteCount)
+        storage = Data()
         byteCount = 0
         overflowed = false
     }

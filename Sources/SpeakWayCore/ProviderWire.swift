@@ -99,7 +99,7 @@ public enum ProviderWire {
         return TextResult(text: text)
     }
 
-    public static func transcriptionConfiguration(model: String, locale: String) -> [String: Any] {
+    public static func transcriptionConfiguration(model: String, locale: String, keywords: [String] = []) -> [String: Any] {
         var transcription: [String: Any] = ["model": model]
         let languages = locale == "ko-en" ? ["ko", "en"] : locale == "auto" ? [] : [String(locale.prefix(2))]
         if model == "gpt-live-transcribe" || model == "gpt-transcribe" {
@@ -109,28 +109,11 @@ public enum ProviderWire {
         } // Older speech models auto-detect when more than one language is expected.
         if model == "gpt-live-transcribe" {
             transcription["delay"] = "low"
+            if !keywords.isEmpty { transcription["keywords"] = keywords }
         }
         return ["type": "session.update", "session": ["type": "transcription", "audio": ["input": [
             "format": ["type": "audio/pcm", "rate": 24000], "transcription": transcription, "turn_detection": NSNull()
         ]]]]
-    }
-}
-
-public struct CartesiaTranscript {
-    public private(set) var text = ""
-    public private(set) var completed = false
-    private var committedText = ""
-    public init() {}
-    public mutating func consume(_ event: [String: Any]) throws {
-        switch event["type"] as? String {
-        case "error": throw SpeakWayError.message("Cartesia could not transcribe this recording. Check your API key, model and language in Settings.")
-        case "transcript":
-            let chunk = event["text"] as? String ?? ""
-            if event["is_final"] as? Bool == true { committedText += chunk; text = committedText }
-            else { text = committedText + chunk }
-        case "flush_done": completed = true; text = committedText
-        default: break
-        }
     }
 }
 
@@ -148,7 +131,9 @@ public struct RealtimeTranscript {
         let type = event["type"] as? String ?? ""
         if type == "error" || type == "conversation.item.input_audio_transcription.failed" {
             let error = event["error"] as? [String: Any]
-            throw SpeakWayError.message(error?["message"] as? String ?? "Live transcription failed. Try recording again.")
+            if error?["code"] as? String == "invalid_api_key" { throw SpeechUploader.RequestFailed(status: 401) }
+            let reason = (error?["message"] as? String).map { ": \($0.hasSuffix(".") ? $0 : $0 + ".")" } ?? "."
+            throw SpeakWayError.message("OpenAI could not transcribe this recording\(reason) Check the speech model in Settings, or choose Try again to send the recording again.")
         }
         if type == "input_audio_buffer.committed" { committedID = event["item_id"] as? String }
         if let id = event["item_id"] as? String {

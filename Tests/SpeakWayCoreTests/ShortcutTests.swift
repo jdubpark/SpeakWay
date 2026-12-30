@@ -1,5 +1,7 @@
 import Testing
 import Foundation
+import CoreGraphics
+@testable import SpeakWay
 @testable import SpeakWayCore
 
 @Test func fnChordsChooseOneModeAndNeverRestartAfterSending() {
@@ -26,6 +28,60 @@ import Foundation
     _ = router.flags(fn: true, shift: false, recording: false)
     #expect(router.keyDown(space: false, escape: true, repeating: false, busy: true) == .cancel)
     #expect(router.flags(fn: false, shift: false, recording: false) == nil)
+}
+
+/// Feeds key events to the handler directly. No event tap is installed and nothing is posted.
+@Test @MainActor func escapeAfterAPastedDictationStillReachesTheAppBeingTypedIn() throws {
+    let monitor = FnKeyMonitor()
+    var actions: [FnShortcut.Action] = []
+    monitor.onAction = { actions.append($0) }
+    let escape = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+
+    // The indicator is the same small one while the paste is on its way and after it.
+    for presentation in [ResultPresentation.delivering, .compact] {
+        monitor.shownLayout = {
+            PopoverLayout(phase: .ready, mode: .dictate, completion: .directPaste, hasPreview: false, presentation: presentation)
+        }
+        #expect(monitor.handle(.keyDown, event: escape) != nil)
+    }
+    #expect(actions == [.cancel, .cancel])
+
+    // SpeakWay keeps the key during a turn, whatever the popover shows.
+    monitor.isBusy = { true }
+    #expect(monitor.handle(.keyDown, event: escape) == nil)
+    // A full result, an error or the launcher is something the user is looking at, so SpeakWay keeps the key.
+    monitor.isBusy = { false }
+    for layout in [PopoverLayout.result(.dictate), .failure, .launcher] {
+        monitor.shownLayout = { layout }
+        #expect(monitor.handle(.keyDown, event: escape) == nil)
+    }
+    #expect(actions.count == 6)
+    // With nothing on screen and no turn, Escape is not SpeakWay's.
+    monitor.shownLayout = { nil }
+    #expect(monitor.handle(.keyDown, event: escape) != nil)
+    #expect(actions.count == 6)
+}
+
+/// An app that acts while Space is held must see the release of a press that it got, and nothing of any other.
+@Test @MainActor func theRepeatsAndTheReleaseOfAKeyGoWhereItsPressWent() throws {
+    let monitor = FnKeyMonitor()
+    func reachesTheApp(_ type: CGEventType, _ key: CGKeyCode = 49, fn: Bool = false, repeating: Bool = false) throws -> Bool {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: type != .keyUp))
+        event.flags = fn ? .maskSecondaryFn : []
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeating ? 1 : 0)
+        return monitor.handle(type, event: event) != nil
+    }
+    // Space was already down in another app when Fn was pressed.
+    #expect(try reachesTheApp(.keyDown))
+    _ = try reachesTheApp(.flagsChanged, 63, fn: true)
+    #expect(try reachesTheApp(.keyDown, fn: true, repeating: true))
+    #expect(try reachesTheApp(.keyUp, fn: true))
+    // Fn + Space is SpeakWay's, also when Fn goes up first.
+    #expect(try !reachesTheApp(.keyDown, fn: true))
+    _ = try reachesTheApp(.flagsChanged, 63)
+    #expect(try !reachesTheApp(.keyDown, repeating: true))
+    #expect(try !reachesTheApp(.keyUp))
+    #expect(try reachesTheApp(.keyDown) && reachesTheApp(.keyUp))
 }
 
 @Test func plainRightOptionTapStartsDictateAndTheNextTapFinishes() {

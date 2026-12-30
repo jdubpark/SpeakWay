@@ -25,10 +25,12 @@ public enum TextFallback {
                                       onFallback: @escaping @MainActor () -> Void = {},
                                       primary: @escaping @MainActor (_ started: @escaping @MainActor () -> Void) async throws -> TextResult,
                                       fallback: (@MainActor () async throws -> TextResult)?) async throws -> TextResult {
+        // Nothing can replace OpenAI without a fallback, so only the turn's own time limit applies.
+        guard let fallback else { return try await primary({}) }
         let failure: Error
         do { return try await withStartBudget(startBudget, provider: provider, operation: primary) }
         catch { failure = error }
-        guard let fallback, shouldRetry(after: failure) else { throw failure }
+        guard shouldRetry(after: failure) else { throw failure }
         try Task.checkCancellation()
         onFallback()
         do {

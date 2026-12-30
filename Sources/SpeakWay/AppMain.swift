@@ -62,7 +62,10 @@ import SpeakWayCore
         model.showOverlay = { [weak self] in self?.popover.show() }
         model.hideOverlay = { [weak self] in self?.popover.hide() }
         model.focusResultEditor = { [weak self] in self?.popover.focusForEditing() }
-        model.shortcuts.isPopoverVisible = { [weak self] in self?.popover.panel.isVisible == true }
+        model.shortcuts.shownLayout = { [weak self] in
+            guard let self, popover.panel.isVisible else { return nil }
+            return model.popoverLayout
+        }
         model.prepareForCapture = { [weak self] in
             guard let self else { return }
             if window?.isKeyWindow == true {

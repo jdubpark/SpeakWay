@@ -80,6 +80,13 @@ import Combine
         sentBytes += max(0, bytes)
         if finished { finish(providerSeconds: nil, completed: false) }
     }
+    /// OpenAI refused the audio, so the request costs nothing.
+    public func reject() {
+        guard started, !finished else { return }
+        finished = true
+        record.rejected()
+        store.record(record)
+    }
     public func finish(providerSeconds: Double?, completed: Bool) {
         guard started else { return }
         if record.state == .completed { return }

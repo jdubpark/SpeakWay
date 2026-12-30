@@ -80,17 +80,6 @@ import Testing
     }
 }
 
-@Test func cartesiaFinalChunksKeepWhitespaceAndExcludePartialRevisions() throws {
-    var transcript = CartesiaTranscript()
-    try transcript.consume(["type": "transcript", "is_final": false, "text": "the wrong"])
-    try transcript.consume(["type": "transcript", "is_final": true, "text": "Hello"])
-    try transcript.consume(["type": "transcript", "is_final": false, "text": " wor"])
-    try transcript.consume(["type": "transcript", "is_final": true, "text": " world."])
-    #expect(!transcript.completed)
-    try transcript.consume(["type": "flush_done"])
-    #expect(transcript.completed && transcript.text == "Hello world.")
-}
-
 @Test func inklingReturnsAnswerWithoutThinkingAndRejectsTruncation() throws {
     let data = Data(#"{"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"Private reasoning"},{"type":"text","text":"The answer."}]}"#.utf8)
     #expect(try ProviderWire.decodeInkling(data).text == "The answer.")
@@ -141,6 +130,22 @@ import Testing
     #expect(restored.locale == "ko-KR")
 }
 
+@Test func settingsSavedBeforeTheCopyAndSoundChoicesLoadUnchangedWithBothOff() throws {
+    // Written by the version before these two choices existed.
+    let stored = Data(#"{"adaptiveVoiceMatching":true,"autoInsert":false,"cartesiaModel":"ink-2","inklingModel":"thinkingmachines/Inkling-Small","languagePolicyVersion":1,"liveDictation":true,"locale":"ko-KR","namesAndTerms":"Hanbit","ollamaModel":"qwen3:8b","onlyMyVoice":true,"openAIModel":"chosen-text-model","saveHistory":false,"speechProvider":"openAI","targetLanguage":"Spanish","textPolicyVersion":1,"textProvider":"openAI","transcriptionModel":"chosen-speech-model","webSearch":false}"#.utf8)
+    var settings = try JSONDecoder().decode(Settings.self, from: stored)
+    #expect(!settings.copyWhenNotInserted && !settings.cueSounds)
+    var expected = Settings()
+    expected.adaptiveVoiceMatching = true; expected.autoInsert = false; expected.liveDictation = true
+    expected.locale = "ko-KR"; expected.namesAndTerms = "Hanbit"; expected.onlyMyVoice = true
+    expected.openAIModel = "chosen-text-model"; expected.saveHistory = false; expected.targetLanguage = "Spanish"
+    expected.transcriptionModel = "chosen-speech-model"; expected.webSearch = false
+    #expect(settings == expected)
+    settings.copyWhenNotInserted = true; settings.cueSounds = true
+    let restored = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
+    #expect(restored.copyWhenNotInserted && restored.cueSounds && restored.locale == "ko-KR")
+}
+
 @Test func speechPayloadSupportsBilingualAndAutomaticInputWithoutConflictingHints() throws {
     #expect(Settings().locale == "ko-en")
     for (model, locale, languages, language) in [
@@ -170,6 +175,35 @@ import Testing
         let restored = try JSONDecoder().decode(Settings.self, from: data)
         #expect(restored.locale == (old == "fr-FR" ? old : "ko-en"))
     }
+}
+
+@Test func namesAndTermsReachOnlyRequestsThatAcceptThem() async throws {
+    var settings = try JSONDecoder().decode(Settings.self, from: Data(#"{"locale":"ko-en"}"#.utf8))
+    #expect(settings.keywords.isEmpty)
+    #expect(!TextRequest(mode: .dictate, transcript: "Hi").input.contains("preferred_spellings"))
+    settings.namesAndTerms = "Hanbit, <Sky>Harbor,\n 다온테크 ,, Hanbit"
+    let restored = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
+    #expect(restored.keywords == ["Hanbit", "SkyHarbor", "다온테크"])
+
+    func sent(_ model: String) throws -> [String]? {
+        let body = ProviderWire.transcriptionConfiguration(model: model, locale: "ko-en", keywords: restored.keywords)
+        let audio = (body["session"] as? [String: Any])?["audio"] as? [String: Any]
+        let config = (audio?["input"] as? [String: Any])?["transcription"] as? [String: Any]
+        return config?["keywords"] as? [String]
+    }
+    #expect(try sent("gpt-live-transcribe") == restored.keywords && sent("gpt-4o-transcribe") == nil)
+
+    let pcm = tone(2_000)
+    let profile = try VoiceProfile(pcm: pcm)
+    for (route, accepts) in [(SpeakerTranscription.quietRoom(), true), (.quietRoom(model: "gpt-4o-transcribe"), false), (.match(profile), false)] {
+        let upload = try await route.prepare(pcm: pcm, key: "key", locale: "ko-en", keywords: restored.keywords)
+        let body = String(decoding: try #require(upload.request.httpBody), as: UTF8.self)
+        #expect(body.contains("name=\"keywords[]\"\r\n\r\n다온테크\r\n") == accepts)
+    }
+    let dictation = TextRequest(mode: .dictate, transcript: "cast ick", keywords: restored.keywords)
+    let input = try #require(JSONSerialization.jsonObject(with: Data(dictation.input.utf8)) as? [String: Any])
+    #expect(input["preferred_spellings"] as? [String] == restored.keywords)
+    #expect(!TextRequest(mode: .ask, transcript: "Hi", keywords: restored.keywords).input.contains("preferred_spellings"))
 }
 
 @Test func streamedEventsKeepUnicodeAndUseTheTerminalResponseForFinalTextAndSources() throws {

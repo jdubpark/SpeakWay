@@ -6,10 +6,14 @@ import SpeakWayCore
     private var source: CFRunLoopSource?
     private var router = FnShortcut()
     private var rightOption = RightOptionShortcut()
+    /// The keys whose press SpeakWay kept. Their repeats and their release stay with it too, and those of any
+    /// other key reach the app that got the press.
+    private var keptKeys: Set<Int64> = []
     private let systemAction = makeSystemFnKeyOverride()
     var isRecording: () -> Bool = { false }
     var isBusy: () -> Bool = { false }
-    var isPopoverVisible: () -> Bool = { false }
+    /// What the popover shows now, or nil while it is hidden.
+    var shownLayout: () -> PopoverLayout? = { nil }
     var onAction: (FnShortcut.Action) -> Void = { _ in }
     var connected: Bool { tap != nil }
     private(set) var suppressesSystemAction = false
@@ -37,16 +41,16 @@ import SpeakWayCore
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         tap = nil; source = nil
-        router.reset()
-        rightOption.reset()
+        forgetKeys()
         systemAction?.restore()
         suppressesSystemAction = false
     }
 
-    private func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func forgetKeys() { router.reset(); rightOption.reset(); keptKeys = [] }
+
+    func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            router.reset()
-            rightOption.reset()
+            forgetKeys()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
@@ -63,13 +67,15 @@ import SpeakWayCore
         } else if type == .keyDown {
             // Key code 61 is Right Option itself. Another key means this hold is a typing chord.
             if code != 61, rightOption.isHeld { rightOption.otherKey() }
-            let fnSpace = code == 49 && router.isFnHeld
-            let canDismiss = isBusy() || isPopoverVisible()
-            let escape = code == 53 && canDismiss
-            action = router.keyDown(space: code == 49, escape: code == 53,
-                                    repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0, busy: canDismiss)
-            consume = fnSpace || escape
-        } else if type == .keyUp { consume = code == 49 && router.isFnHeld }
+            let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let layout = shownLayout()
+            // The indicator never takes the keyboard, so that Escape was typed for the app in front.
+            // It still hides the indicator, and a delivery under way finishes.
+            let keeps = code == 49 ? router.isFnHeld : code == 53 && (isBusy() || (layout != nil && layout != .compactResult))
+            if !repeating { if keeps { keptKeys.insert(code) } else { keptKeys.remove(code) } }
+            consume = keptKeys.contains(code)
+            action = router.keyDown(space: code == 49, escape: code == 53, repeating: repeating, busy: isBusy() || layout != nil)
+        } else if type == .keyUp { consume = keptKeys.remove(code) != nil }
         if let action { onAction(action) }
         return consume ? nil : Unmanaged.passUnretained(event)
     }
