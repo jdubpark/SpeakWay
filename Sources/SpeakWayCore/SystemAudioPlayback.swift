@@ -15,24 +15,24 @@ public struct PlaybackContext: Equatable, Sendable {
 }
 
 public enum SystemAudioPlayback: Sendable {
-    private static let unavailable = PlaybackContext(isOutputActive: false, isHeadphones: false)
     private static let headphoneKeywords = [
         "headphone", "airpods", "earpods", "headset", "earbud", "earphone", "beats", "buds"
     ]
 
-    public static func current() -> PlaybackContext {
+    /// Playback by other apps. SpeakWay's own voice processing keeps the output running while it records.
+    /// A state that cannot be read counts as playback, because another voice may then be in the recording.
+    @Sendable public static func current() -> PlaybackContext {
         guard let device = readUInt32(kAudioHardwarePropertyDefaultOutputDevice,
-                                      on: AudioObjectID(kAudioObjectSystemObject)),
-              device != kAudioObjectUnknown,
-              let running = readUInt32(kAudioDevicePropertyDeviceIsRunningSomewhere, on: device),
-              let transport = readUInt32(kAudioDevicePropertyTransportType, on: device) else {
-            return unavailable
+                                      on: AudioObjectID(kAudioObjectSystemObject)) else {
+            return PlaybackContext(isOutputActive: true, isHeadphones: false)
         }
-        let active = running != 0
-        guard active else { return PlaybackContext(isOutputActive: false, isHeadphones: false) }
+        guard device != kAudioObjectUnknown, readUInt32(kAudioDevicePropertyDeviceIsRunningSomewhere, on: device) != 0,
+              mayPlay(processes(), besides: getpid()) else {
+            return PlaybackContext(isOutputActive: false, isHeadphones: false)
+        }
 
         var headphones = false
-        if transport == kAudioDeviceTransportTypeBuiltIn {
+        if readUInt32(kAudioDevicePropertyTransportType, on: device) == kAudioDeviceTransportTypeBuiltIn {
             let wiredHeadphones: UInt32 = 0x6864706E // 'hdpn'
             if let source = readUInt32(kAudioDevicePropertyDataSource, on: device,
                                        scope: kAudioObjectPropertyScopeOutput),
@@ -44,6 +44,27 @@ public enum SystemAudioPlayback: Sendable {
             headphones = Self.headphoneKeywords.contains { name.contains($0) }
         }
         return PlaybackContext(isOutputActive: true, isHeadphones: headphones)
+    }
+
+    typealias AudioProcess = (pid: UInt32?, runsOutput: UInt32?)
+
+    /// Nil for `processes` means that the list cannot be read.
+    static func mayPlay(_ processes: [AudioProcess]?, besides own: pid_t) -> Bool {
+        processes?.contains { $0.runsOutput != 0 && $0.pid != UInt32(bitPattern: own) } ?? true
+    }
+
+    private static func processes() -> [AudioProcess]? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+        var objects = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &objects) == noErr else { return nil }
+        return objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size).map {
+            (readUInt32(kAudioProcessPropertyPID, on: $0), readUInt32(kAudioProcessPropertyIsRunningOutput, on: $0))
+        }
     }
 
     private static func readUInt32(_ selector: AudioObjectPropertySelector, on object: AudioObjectID,

@@ -74,8 +74,12 @@ public struct UsageRecord: Codable, Identifiable, Equatable, Sendable {
             }
         }
         if let items = object["output"] as? [[String: Any]] {
-            // Count tool calls, not citations or the fact that search was enabled.
-            searchCalls = items.filter { $0["type"] as? String == "web_search_call" }.count
+            // Count paid searches, not citations. Opening or searching within a page is not a search,
+            // and older responses name no action.
+            searchCalls = items.filter {
+                $0["type"] as? String == "web_search_call"
+                    && ($0["action"] as? [String: Any])?["type"] as? String ?? "search" == "search"
+            }.count
             searchCostUSD = Decimal(searchCalls!) / 100
         }
     }
@@ -90,6 +94,12 @@ public struct UsageRecord: Codable, Identifiable, Equatable, Sendable {
         if let audioSeconds { modelCostUSD = UsagePricing.speechCost(model: model, seconds: audioSeconds) }
     }
 
+    /// OpenAI refused the request (HTTP 4xx), so nothing was processed or billed.
+    public mutating func rejected() {
+        state = .interrupted
+        modelCostUSD = 0; searchCalls = 0; searchCostUSD = 0
+    }
+
     public mutating func interrupt() { if state == .pending { state = .interrupted } }
 
     private static func count(_ value: Any?) -> Int? {
@@ -101,9 +111,9 @@ public struct UsageRecord: Codable, Identifiable, Equatable, Sendable {
 }
 
 /// Snapshot of published USD prices. Unknown models stay unpriced, never free.
-/// https://developers.openai.com/api/docs/pricing (2026-10-13)
+/// https://developers.openai.com/api/docs/pricing (2026-12-30)
 public enum UsagePricing {
-    public static let checkedOn = "2026-10-13"
+    public static let checkedOn = "2026-12-30"
 
     public static func speechCost(model: String, seconds: Double) -> Decimal? {
         guard seconds.isFinite, seconds >= 0 else { return nil }
@@ -111,7 +121,7 @@ public enum UsagePricing {
         switch model {
         case "gpt-live-transcribe", "gpt-realtime-whisper": rate = Decimal(string: "0.017")!
         case "gpt-transcribe": rate = Decimal(string: "0.0045")!
-        case "whisper-1": rate = Decimal(string: "0.006")!
+        case "gpt-4o-transcribe-diarize", "whisper-1": rate = Decimal(string: "0.006")!
         default: return nil
         }
         return Decimal(seconds) / 60 * rate

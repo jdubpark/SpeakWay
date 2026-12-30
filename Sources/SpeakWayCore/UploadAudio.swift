@@ -2,50 +2,24 @@ import AudioToolbox
 import Foundation
 import os
 
-/// Encodes a recording or voice reference from mono, 24 kHz PCM16.
+/// Encodes a recording or voice reference from mono, 24 kHz PCM16. It keeps silence at the ends:
+/// a level that separates silence from speech also cuts off words spoken quietly.
 public struct UploadAudio: Sendable {
     public let data: Data
     public let mediaType: String
     public let fileExtension: String
-    public let effectivePCMBytes: Int
 
-    public init(pcm: Data, trimSilence: Bool = false) throws {
+    public init(pcm: Data) throws {
         guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= VoiceProfile.sampleRate * 2 * 310 else {
             throw SpeakWayError.message("Recording must be non-empty 24 kHz mono audio and no longer than 310 seconds.")
         }
-        let trimmed = trimSilence ? Self.trimmingSilence(from: pcm) : pcm
-        effectivePCMBytes = trimmed.count
-        let compressed = Self.m4a(trimmed, codec: kAudioFormatMPEG4AAC)
-            ?? Self.m4a(trimmed, codec: kAudioFormatAppleLossless)
-        if let compressed, compressed.count < trimmed.count + 44 {
+        let compressed = Self.m4a(pcm, codec: kAudioFormatMPEG4AAC)
+            ?? Self.m4a(pcm, codec: kAudioFormatAppleLossless)
+        if let compressed, compressed.count < pcm.count + 44 {
             (data, mediaType, fileExtension) = (compressed, "audio/mp4", "m4a")
         } else {
-            (data, mediaType, fileExtension) = (try PCM24KMonoWAV.data(from: trimmed), "audio/wav", "wav")
+            (data, mediaType, fileExtension) = (try PCM24KMonoWAV.data(from: pcm), "audio/wav", "wav")
         }
-    }
-
-    private static func trimmingSilence(from pcm: Data) -> Data {
-        let frames = pcm.count / 2
-        let window = 480 // 20 ms
-        let padding = 4_800 // 200 ms
-        let levels = pcm.withUnsafeBytes { bytes in
-            stride(from: 0, to: frames, by: window).map { start in
-                let end = min(start + window, frames)
-                var energy = 0.0
-                for frame in start..<end {
-                    let sample = Double(bytes.loadUnaligned(fromByteOffset: frame * 2, as: Int16.self))
-                    energy += sample * sample
-                }
-                return sqrt(energy / Double(end - start))
-            }
-        }
-        let threshold = max(120, (levels.max() ?? 0) * 0.04)
-        guard let first = levels.firstIndex(where: { $0 > threshold }),
-              let last = levels.lastIndex(where: { $0 > threshold }) else { return pcm }
-        let lower = max(0, first * window - padding) * 2
-        let upper = min(frames, (last + 1) * window + padding) * 2
-        guard upper - lower >= 9_600 else { return pcm }
-        return pcm[(pcm.startIndex + lower)..<(pcm.startIndex + upper)]
     }
 
     /// Give Core Audio a seekable in-memory M4A file. Voice samples never need a temporary file.
@@ -126,7 +100,7 @@ public struct CachedVoiceReference: Equatable, Sendable {
     public let pcmBytes: Int
 
     public init(profile: VoiceProfile) throws {
-        let audio = try UploadAudio(pcm: profile.pcm, trimSilence: false)
+        let audio = try UploadAudio(pcm: profile.pcm)
         self.profile = profile
         dataURL = "data:\(audio.mediaType);base64,\(audio.data.base64EncodedString())"
         pcmBytes = profile.pcm.count

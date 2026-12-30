@@ -8,14 +8,14 @@ struct LocalSpeakerGateTests {
         let output = GateOutput()
         let gate = output.makeGate()
         let preRoll = tone(160, amplitude: 100)
-        let speech = tone(900)
+        let speech = tone(1_500)
         let pcm = tone(140, amplitude: 40) + preRoll + speech
         // Split both frames and individual Int16 samples across calls.
         for start in stride(from: 0, to: pcm.count, by: 1_477) {
             await gate.append(pcm24k: pcm[start..<min(start + 1_477, pcm.count)])
         }
         #expect(output.audio == preRoll + speech)
-        let continuation = silence(100) + tone(500)
+        let continuation = silence(100) + tone(1_500)
         await gate.append(pcm24k: continuation)
         let expected = preRoll + speech + continuation
         #expect(output.audio == expected)
@@ -34,22 +34,81 @@ struct LocalSpeakerGateTests {
         let engine = ToneEngine()
         let output = GateOutput()
         let gate = output.makeGate(engine: engine)
-        let speech = tone(1_965)
+        let speech = tone(3_065)
         await gate.append(pcm24k: speech)
-        #expect(output.audio == speech.prefix(1_900 * 48))
+        #expect(output.audio == speech.prefix(3_000 * 48))
         _ = await gate.finish()
         #expect(output.audio == speech)
-        // The 65 ms tail must be scored with the preceding speech, and each 500 ms verified step
-        // checks both the rolling context and the newly arrived 500 ms speech step.
+        // The 65 ms tail must be scored with the preceding speech, and the 1.5 s verified step
+        // checks both the rolling context and the newly arrived speech.
         let sizes = await engine.windowSizes
-        #expect(sizes == [14_400, 22_400, 8_000, 24_000, 8_000, 24_000])
+        #expect(sizes == [24_000, 48_000, 24_000, 48_000])
+    }
+
+    @Test func theEndOfAWordIsKeptHoweverShortItIsAfterACheck() async {
+        for milliseconds in [1_520, 1_540, 1_560, 1_620, 3_020, 3_040] {
+            let output = GateOutput()
+            let gate = output.makeGate()
+            let speech = tone(milliseconds)
+            await gate.append(pcm24k: speech + silence(400))
+            guard case .verified(_, true, false, false, _) = await gate.finish() else { Issue.record("\(milliseconds) ms were not verified"); continue }
+            #expect(output.audio == speech, "\(milliseconds) ms")
+        }
+    }
+
+    @Test func aShortWordRightAfterARejectedVoiceAsksForReview() async {
+        // The first check hears 1,500 ms and leaves out all of it, with the words of the user if there were any.
+        let mixed = tone(900, user: 0) + tone(600, amplitude: 4_000)
+        let short = tone(900, user: 0) + tone(580, amplitude: 4_000), reversed = tone(900, amplitude: 2_000) + tone(600, user: 0)
+        for (first, pause, review) in [(mixed, 0, true), (mixed, 240, true), (mixed, 400, true), (short, 400, true), (reversed, 400, true),
+                                       (tone(1_500, user: 0), 400, false)] {
+            let output = GateOutput()
+            let gate = output.makeGate()
+            await gate.append(pcm24k: first + silence(pause) + tone(600, amplitude: 4_000) + silence(400))
+            _ = await gate.finish()
+            #expect(output.audio.suffix(600 * 48) == tone(600, amplitude: 4_000), "\(pause) ms")
+            #expect(await gate.snapshot().mayLackOwnWords == review, "\(pause) ms")
+        }
+        // With nothing else to go on, the whole recording gets a second opinion.
+        for (only, unclear) in [(mixed, true), (reversed, true), (tone(1_500, user: 0), false)] {
+            let gate = GateOutput().makeGate()
+            await gate.append(pcm24k: only)
+            if case .ambiguousNeedsCloudMatch = await gate.finish() { #expect(unclear) } else { #expect(!unclear) }
+        }
+    }
+
+    @Test func anOldVoiceDoesNotSupportAnUnclearOneThroughANewerVoice() async {
+        // The newer voice alone is too little support.
+        for (pause, supported) in [(1_000, true), (30_000, false)] {
+            let output = GateOutput()
+            let gate = output.makeGate()
+            await gate.setStrictMode(true)
+            let unclear = tone(1_000, user: 0.36)
+            for part in [tone(1_500), silence(pause), tone(1_500, amplitude: 800), silence(400), unclear] { await gate.append(pcm24k: part) }
+            _ = await gate.finish()
+            #expect((output.audio.range(of: unclear) != nil) == supported, "\(pause) ms")
+        }
+    }
+
+    @Test func aVoiceThatScoresLowInShortClipsKeepsEveryWord() async {
+        // The model scores half-second clips of the right speaker near 0.40 and 0.3 s clips near 0.26.
+        let output = GateOutput()
+        let gate = output.makeGate(engine: ToneEngine(scoresShortClipsLow: true))
+        let speech = tone(6_300)
+        await gate.append(pcm24k: speech)
+        let outcome = await gate.finish()
+        #expect(output.audio == speech)
+        guard case .verified(_, true, false, false, _) = outcome else {
+            Issue.record("Expected a fully verified turn, got \(outcome)")
+            return
+        }
     }
 
     @Test func zeroPauseSpeakerSwitchAtEqualVolumeIsRejected() async {
         let output = GateOutput()
         let gate = output.makeGate()
-        let user = tone(900, amplitude: 6_000)
-        let other = tone(500, user: 0, amplitude: 6_000)
+        let user = tone(1_500, amplitude: 6_000)
+        let other = tone(1_500, user: 0, amplitude: 6_000)
         await gate.append(pcm24k: user + other)
         let snapshot = await gate.snapshot()
         #expect(snapshot.rejectedOtherSpeaker)
@@ -63,7 +122,7 @@ struct LocalSpeakerGateTests {
     @Test func shortOtherSpeakerTailInsideHangoverIsRejected() async {
         let output = GateOutput()
         let gate = output.makeGate()
-        let user = tone(900, amplitude: 6_000)
+        let user = tone(1_500, amplitude: 6_000)
         // 200 ms of another speaker immediately following verified speech (no pause).
         let otherTail = tone(200, user: 0, amplitude: 6_000)
         await gate.append(pcm24k: user + otherTail)
@@ -79,9 +138,10 @@ struct LocalSpeakerGateTests {
     @Test func ambiguousMiddleSentenceEscalatesInsteadOfSilentlyDropping() async {
         let output = GateOutput()
         let gate = output.makeGate()
-        let first = tone(1_000)
-        let ambiguousMiddle = tone(1_000, user: 0.44)
-        let third = tone(1_000)
+        // Quiet user speech on each side cannot settle whose voice the louder middle sentence is.
+        let first = tone(1_000, amplitude: 2_000)
+        let ambiguousMiddle = tone(1_400, user: 0.36, amplitude: 20_000)
+        let third = tone(1_000, amplitude: 2_000)
         for segment in [first, silence(400), ambiguousMiddle, silence(400), third] {
             await gate.append(pcm24k: segment)
         }
@@ -92,7 +152,7 @@ struct LocalSpeakerGateTests {
         }
         #expect(!allVerified && hasAmbiguous)
         let action = ProtectedSpeechRouting.decideForLocalGate(
-            outcome: outcome, streamHealthy: true, verifiedPCMBytes: output.audio.count)
+            outcome: outcome, verifiedPCMBytes: output.audio.count)
         guard case .cloudSpeakerMatch = action else {
             Issue.record("Expected cloud fallback so middle sentence is not silently dropped, got \(action)")
             return
@@ -102,9 +162,9 @@ struct LocalSpeakerGateTests {
     @Test func borderlineOnsetResolvesWhenFullerContextConfirmsUser() async {
         let output = GateOutput()
         let gate = output.makeGate()
-        // First 900 ms is borderline (0.44), followed immediately by 900 ms clear user speech.
-        let onset = tone(900, user: 0.44)
-        let clear = tone(900, user: 1.0)
+        // The first 1.5 s is borderline (0.38), followed immediately by 1.5 s of clear user speech.
+        let onset = tone(1_500, user: 0.38)
+        let clear = tone(1_500, user: 1.0)
         await gate.append(pcm24k: onset)
         // Held for fuller context, not prematurely dropped as ambiguous.
         #expect(output.audio.isEmpty)
@@ -124,33 +184,31 @@ struct LocalSpeakerGateTests {
             verifiedBytes: 24_000, allSpeechVerified: true, rejectedOtherSpeaker: false,
             hasAmbiguousSpeech: false, maxSimilarity: 0.85)
         #expect(ProtectedSpeechRouting.decideForLocalGate(
-            outcome: cleanVerified, streamHealthy: true, verifiedPCMBytes: 24_000) == .finishGatedLiveStream)
+            outcome: cleanVerified, verifiedPCMBytes: 24_000) == .transcribeVerified)
         #expect(ProtectedSpeechRouting.decideForLocalGate(
-            outcome: cleanVerified, streamHealthy: false, verifiedPCMBytes: 24_000) == .transcribeVerifiedPCMOverHTTP)
-        #expect(ProtectedSpeechRouting.decideForLocalGate(
-            outcome: cleanVerified, streamHealthy: true, verifiedPCMBytes: 1_000) == .rejectUnmatched)
+            outcome: cleanVerified, verifiedPCMBytes: 1_000) == .rejectUnmatched)
 
         let verifiedWithRejectedOther = LocalSpeakerGate.GateOutcome.verified(
             verifiedBytes: 24_000, allSpeechVerified: false, rejectedOtherSpeaker: true,
             hasAmbiguousSpeech: false, maxSimilarity: 0.85)
         #expect(ProtectedSpeechRouting.decideForLocalGate(
-            outcome: verifiedWithRejectedOther, streamHealthy: true, verifiedPCMBytes: 24_000) == .finishGatedLiveStream)
+            outcome: verifiedWithRejectedOther, verifiedPCMBytes: 24_000) == .transcribeVerified)
 
         let verifiedWithAmbiguity = LocalSpeakerGate.GateOutcome.verified(
             verifiedBytes: 24_000, allSpeechVerified: false, rejectedOtherSpeaker: false,
             hasAmbiguousSpeech: true, maxSimilarity: 0.85)
         if case .cloudSpeakerMatch = ProtectedSpeechRouting.decideForLocalGate(
-            outcome: verifiedWithAmbiguity, streamHealthy: true, verifiedPCMBytes: 24_000) {} else {
+            outcome: verifiedWithAmbiguity, verifiedPCMBytes: 24_000) {} else {
             Issue.record("Ambiguous segment must escalate to cloud matching")
         }
 
         let noMatch = LocalSpeakerGate.GateOutcome.noMatchedSpeech(rejectedOtherSpeaker: true, maxSimilarity: 0.12)
         #expect(ProtectedSpeechRouting.decideForLocalGate(
-            outcome: noMatch, streamHealthy: true, verifiedPCMBytes: 0) == .rejectUnmatched)
+            outcome: noMatch, verifiedPCMBytes: 0) == .rejectUnmatched)
 
         let shortAmbiguous = LocalSpeakerGate.GateOutcome.ambiguousNeedsCloudMatch(reason: "too short", maxSimilarity: 0.45)
         #expect(ProtectedSpeechRouting.decideForLocalGate(
-            outcome: shortAmbiguous, streamHealthy: true, verifiedPCMBytes: 0) == .cloudSpeakerMatch(reason: "too short"))
+            outcome: shortAmbiguous, verifiedPCMBytes: 0) == .cloudSpeakerMatch(reason: "too short"))
 
         // Batch fallback matrix
         #expect(ProtectedSpeechRouting.decideForBatchFallback(
@@ -219,10 +277,10 @@ struct LocalSpeakerGateTests {
     @Test func rejectionMidBurstRequiresFreshVerification() async {
         let output = GateOutput()
         let gate = output.makeGate()
-        let user = tone(900, amplitude: 1_800)
+        let user = tone(1_500, amplitude: 1_800)
         await gate.append(pcm24k: user)
-        // The louder second voice dominates even with the first 900 ms still in context.
-        await gate.append(pcm24k: tone(500, user: 0))
+        // The louder second voice dominates even with the first 1.5 s still in context.
+        await gate.append(pcm24k: tone(1_500, user: 0))
         let rejected = await gate.snapshot()
         #expect(rejected.rejectedOtherSpeaker)
         #expect(output.audio == user)
@@ -242,16 +300,16 @@ struct LocalSpeakerGateTests {
         let gate = output.makeGate()
         await gate.append(pcm24k: tone(400, user: 0, amplitude: 20_000))
         for _ in 0..<5 {
-            await gate.append(pcm24k: silence(240) + tone(100, amplitude: 5_000))
+            await gate.append(pcm24k: silence(240) + tone(220, amplitude: 2_000))
         }
-        // These 900 ms of speech span 2.1 s, with no pause long enough to end the burst.
+        // These 1.5 s of speech span 2.7 s, with no pause long enough to end the burst.
         let snapshot = await gate.snapshot()
         #expect(snapshot.rejectedOtherSpeaker)
         #expect(output.audio.isEmpty)
     }
 
     @Test func strictModeWithholdsAnOverlapAcceptedInNormalMode() async {
-        let chord = tone(900, user: 0.54)
+        let chord = tone(1_500, user: 0.47)
         let normal = GateOutput()
         let normalGate = normal.makeGate()
         await normalGate.append(pcm24k: chord)
@@ -267,7 +325,7 @@ struct LocalSpeakerGateTests {
         let snapshot = await gate.snapshot()
         #expect(snapshot.hasAmbiguousSpeech)
         #expect(!snapshot.rejectedOtherSpeaker)
-        #expect(abs(snapshot.maxSimilarity - 0.54) < 0.01)
+        #expect(abs(snapshot.maxSimilarity - 0.47) < 0.01)
         guard case .ambiguousNeedsCloudMatch = outcome else {
             Issue.record("Expected a strict-mode cloud match, got \(outcome)")
             return
@@ -289,14 +347,14 @@ struct LocalSpeakerGateTests {
         let output = GateOutput()
         let gate = output.makeGate()
         // The last partial frame takes the turn past the 350 ms scoring minimum.
-        await gate.append(pcm24k: tone(355, user: 0.44))
+        await gate.append(pcm24k: tone(355, user: 0.38))
         let outcome = await gate.finish()
         guard case .ambiguousNeedsCloudMatch(let reason, let score) = outcome else {
             Issue.record("Expected an ambiguous short turn, got \(outcome)")
             return
         }
         #expect(!reason.isEmpty)
-        #expect(abs(score - 0.44) < 0.01)
+        #expect(abs(score - 0.38) < 0.01)
         #expect(output.audio.isEmpty)
     }
 
@@ -319,9 +377,92 @@ struct LocalSpeakerGateTests {
             Issue.record("Expected a cloud match for a short word, got \(outcome)")
             return
         }
-        let snapshot = await gate.snapshot()
-        #expect(snapshot.evaluatedWindows == 0)
         #expect(output.audio.isEmpty)
+    }
+
+    @Test func shortWordsBesidePausesKeepTheirPlaceAndClicksDoNot() async {
+        let output = GateOutput()
+        let gate = output.makeGate(engine: ToneEngine(scoresShortClipsLow: true))
+        let word = tone(300), sentence = tone(1_600), click = tone(40)
+        for part in [word, silence(400), sentence, silence(400), word, silence(400), click, silence(400)] {
+            await gate.append(pcm24k: part)
+        }
+        let outcome = await gate.finish()
+        // The pauses keep their length. A longer one would be cut to 250 ms and 160 ms of pre-roll.
+        #expect(output.audio == word + silence(400) + sentence + silence(400) + word)
+        guard case .verified(_, true, false, false, _) = outcome else {
+            Issue.record("Expected a fully verified turn, got \(outcome)")
+            return
+        }
+    }
+
+    @Test func verifiedSpeechSupportsAWordOnlyNearbyAndNotAcrossAnotherVoice() async {
+        let mine = tone(1_600), unclear = tone(1_400, user: 0.36), stranger = tone(500, user: 0)
+        // Joined with the user's speech, the unclear voice passes. Alone it is neither accepted nor rejected.
+        for (parts, supported) in [([mine, silence(500), unclear], true), ([unclear, silence(500), mine], true),
+                                   ([mine, silence(2_100), unclear], false), ([unclear, silence(2_100), mine], false),
+                                   ([mine, silence(30_000), unclear], false), ([unclear, silence(30_000), mine], false),
+                                   ([mine, silence(400), stranger, silence(400), unclear], false),
+                                   ([unclear, silence(400), stranger, silence(400), mine], false)] {
+            let output = GateOutput()
+            let gate = output.makeGate()
+            await gate.setStrictMode(true)
+            for part in parts { await gate.append(pcm24k: part) }
+            guard case .verified(_, _, _, let ambiguous, _) = await gate.finish() else { Issue.record("The user spoke"); continue }
+            #expect(ambiguous == !supported && (output.audio.range(of: unclear) != nil) == supported)
+        }
+    }
+
+    @Test func verifiedAudioIsNeverLongerThanTheRecording() async {
+        let output = GateOutput()
+        let gate = output.makeGate()
+        // These pauses are just long enough to end a burst.
+        let recording = Data((0..<20).map { _ in tone(1_500) + silence(260) }.joined())
+        await gate.append(pcm24k: recording)
+        _ = await gate.finish()
+        #expect(output.audio == recording.dropLast(silence(260).count))
+    }
+
+    @Test func aCutThatMayHoldTheUsersWordsIsReportedAndAnotherVoiceOnItsOwnIsNot() async {
+        let sentence = tone(1_600), other = tone(1_500, user: 0)
+        for (parts, mayLack) in [([sentence, silence(400), other, silence(400)], false),
+                                 ([other, silence(400), sentence], false),
+                                 ([tone(1_500), other], true), ([other, tone(1_500)], true),
+                                 ([sentence, silence(3_000), tone(200, user: 0.5), silence(400)], true)] {
+            let gate = GateOutput().makeGate()
+            for part in parts { await gate.append(pcm24k: part) }
+            _ = await gate.finish()
+            #expect(await gate.snapshot().mayLackOwnWords == mayLack)
+        }
+    }
+
+    @Test func aCancelledGateReleasesNothingWhenItsModelAnswersLate() async throws {
+        let output = GateOutput(), engine = HeldEngine()
+        let gate = output.makeGate(engine: engine)
+        await gate.append(pcm24k: tone(1_600))
+        let released = output.audio
+        await engine.hold()
+        let feed = Task { await gate.append(pcm24k: tone(1_600)) }
+        while await !engine.isWaiting { await Task.yield() }
+        await gate.cancel()
+        await engine.answer()
+        await feed.value
+        _ = await gate.finish()
+        #expect(!released.isEmpty && output.audio == released)
+    }
+
+    @Test func anotherVoiceBesideAPauseIsStillWithheld() async {
+        let output = GateOutput()
+        let gate = output.makeGate(engine: ToneEngine(scoresShortClipsLow: true))
+        let sentence = tone(1_600), other = tone(300, user: 0)
+        for part in [other, silence(400), sentence, silence(400), other, silence(400)] {
+            await gate.append(pcm24k: part)
+        }
+        guard case .verified(_, false, true, false, _) = await gate.finish() else {
+            Issue.record("Expected the other voice to be rejected")
+            return
+        }
+        #expect(output.audio == silence(160) + sentence)
     }
 
     @Test func noiseFloorAdaptsToBackgroundAndRecoversAfterQuiet() async {
@@ -333,7 +474,7 @@ struct LocalSpeakerGateTests {
         #expect(background.evaluatedWindows == 0)
         #expect(output.audio.isEmpty)
 
-        let softVoice = tone(900, amplitude: 410)
+        let softVoice = tone(1_500, amplitude: 410)
         await gate.append(pcm24k: silence(300) + softVoice)
         #expect(output.audio == silence(160) + softVoice)
     }
@@ -440,13 +581,38 @@ private final class GateOutput: Sendable {
     }
 }
 
+/// Hears the user's voice. Once held, it answers when the test says so.
+private actor HeldEngine: SpeakerEmbeddingEngine {
+    private var holds = false
+    private var waiting: CheckedContinuation<Void, Never>?
+    var isWaiting: Bool { waiting != nil }
+    func embedding(for16kHz samples: [Float]) async throws -> [Float] {
+        if holds { await withCheckedContinuation { waiting = $0 } }
+        return [1, 0]
+    }
+    func hold() { holds = true }
+    func answer() { waiting?.resume(); waiting = nil }
+}
+
 // The two orthogonal coordinates are the measured amplitudes at 500 and 1,000 Hz.
 // Project onto both phases so the resampler's delay cannot change the speaker.
-private actor ToneEngine: SpeakerEmbeddingEngine {
+actor ToneEngine: SpeakerEmbeddingEngine {
     private(set) var windowSizes: [Int] = []
     private let scale: Float
+    private let scoresShortClipsLow: Bool
 
-    init(scale: Float = 1) { self.scale = scale }
+    init(scale: Float = 1, scoresShortClipsLow: Bool = false) {
+        self.scale = scale
+        self.scoresShortClipsLow = scoresShortClipsLow
+    }
+
+    /// Median similarity of a speaker's own clips by length, from scripts/benchmark-gate.sh.
+    private static func ownVoiceScore(seconds: Double) -> Double {
+        let table = [(0.0, 0.0), (0.2, 0.14), (0.3, 0.26), (0.5, 0.40), (0.9, 0.54), (1.5, 0.63), (3.0, 0.70)]
+        guard let upper = table.firstIndex(where: { $0.0 >= seconds }), upper > 0 else { return 0.70 }
+        let (x0, y0) = table[upper - 1], (x1, y1) = table[upper]
+        return y0 + (y1 - y0) * (seconds - x0) / (x1 - x0)
+    }
 
     func embedding(for16kHz samples: [Float]) async throws -> [Float] {
         windowSizes.append(samples.count)
@@ -464,15 +630,19 @@ private actor ToneEngine: SpeakerEmbeddingEngine {
         let other = magnitude(at: 1_000)
         let norm = hypot(user, other)
         guard norm > 0 else { throw SpeakWayError.message("Missing test tone") }
+        if scoresShortClipsLow {
+            let score = user / norm * Self.ownVoiceScore(seconds: Double(samples.count) / 16_000)
+            return [Float(score), Float(sqrt(1 - score * score))]
+        }
         return [Float(user / norm) * scale, Float(other / norm) * scale]
     }
 }
 
-private func silence(_ milliseconds: Int) -> Data {
+func silence(_ milliseconds: Int) -> Data {
     Data(count: milliseconds * 48)
 }
 
-private func tone(_ milliseconds: Int, user: Double = 1, amplitude: Double = 12_000) -> Data {
+func tone(_ milliseconds: Int, user: Double = 1, amplitude: Double = 12_000) -> Data {
     let other = sqrt(1 - user * user)
     let samples = (0..<(milliseconds * 24)).map { index in
         let phase = 2 * Double.pi * 500 * Double(index) / 24_000

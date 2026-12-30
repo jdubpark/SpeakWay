@@ -5,7 +5,7 @@ import Testing
 
 /// A real loopback HTTP/1.1 peer: tests exercise URLSession buffering, cancellation,
 /// connection reuse, and request bodies instead of emulating the client transport.
-@MainActor private final class HTTPFixture {
+@MainActor final class HTTPFixture {
     let listener: NWListener
     var connections: [NWConnection] = []
     var requests: [String] = []
@@ -149,14 +149,18 @@ import Testing
             HTTPFixture.send(HTTPFixture.headers(length: 2, mime: "application/json", status: status) + "{}", on: connection)
         }
         var started = false
+        var receipt = UsageRecord(mode: .dictate, kind: .text, model: "gpt-6-luna")
         do {
-            _ = try await client.post(url: url, body: [:], provider: "OpenAI", onStart: { started = true })
+            _ = try await client.post(url: url, body: [:], provider: "OpenAI", streaming: status != 401, onStart: { started = true },
+                                      onRejected: { receipt.rejected() })
             Issue.record("HTTP \(status) returned data")
         } catch {
             #expect(TextFallback.shouldRetry(after: error) == (status == 429 || status == 503), "HTTP \(status)")
             #expect(error.localizedDescription.contains("HTTP \(status)"))
         }
         #expect(!started)
+        // A refused request is free. A server error may have been billed, so its cost stays unknown.
+        #expect(receipt.hasUnknownCost == (status == 503), "HTTP \(status)")
     }
     server.handler = { connection, _ in HTTPFixture.send(HTTPFixture.headers(length: 2, mime: "application/json") + "{}", on: connection) }
     var started = false

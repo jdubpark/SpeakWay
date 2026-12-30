@@ -4,7 +4,7 @@ import Foundation
 /// Selects a single file transcription request before any audio leaves the Mac.
 public enum SpeakerTranscription: Sendable {
     case match(VoiceProfile)
-    case quietRoom
+    case quietRoom(model: String = SpeakerTranscription.quietRoomModel)
 
     /// OpenAI documents this deprecated model for retirement on 2027-02-26.
     /// Never fall back to unfiltered transcription if it becomes unavailable.
@@ -18,12 +18,14 @@ public enum SpeakerTranscription: Sendable {
     public struct Result: Equatable, Sendable {
         public let text: String
         public let audioSeconds: Double?
+        /// OpenAI heard more of the user's words than `text` holds.
+        public var leavesOutWords = false
     }
 
     private var modelName: String {
         switch self {
         case .match: return Self.model
-        case .quietRoom: return Self.quietRoomModel
+        case .quietRoom(let model): return model
         }
     }
 
@@ -34,18 +36,18 @@ public enum SpeakerTranscription: Sendable {
 
         public var modelName: String { route.modelName }
 
-        public func transcript(from data: Data) throws -> String {
+        public func transcript(from data: Data) throws -> Result {
             switch route {
             case .match:
-                return try SpeakerTranscription.decodeMatchedResponse(data).text
+                return try SpeakerTranscription.decodeMatchedResponse(data)
             case .quietRoom:
                 guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       object["error"] == nil, object["segments"] == nil,
                       let text = (object["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty else {
-                    throw SpeakWayError.message("OpenAI returned no usable transcription. Try recording again.")
+                    throw SpeakWayError.message("OpenAI returned no usable transcript. Try again, or record again.")
                 }
-                return text
+                return Result(text: text, audioSeconds: nil)
             }
         }
 
@@ -63,12 +65,12 @@ public enum SpeakerTranscription: Sendable {
         }
     }
 
-    @concurrent public func prepare(pcm: Data, key: String, locale: String,
+    @concurrent public func prepare(pcm: Data, key: String, locale: String, keywords: [String] = [],
                                     cachedReference: CachedVoiceReference? = nil) async throws -> Upload {
         try Task.checkCancellation()
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else { throw SpeakWayError.message("Add your OpenAI API key in Settings.") }
-        let recording = try UploadAudio(pcm: pcm, trimSilence: true)
+        let recording = try UploadAudio(pcm: pcm)
         guard recording.data.count <= Self.maxFileBytes else { throw SpeakWayError.message("This recording exceeds OpenAI’s 25 MB file limit.") }
 
         let boundary = "SpeakWay-\(UUID().uuidString)"
@@ -77,7 +79,7 @@ public enum SpeakerTranscription: Sendable {
             body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8)
         }
         field("model", modelName)
-        var sentPCMBytes = recording.effectivePCMBytes
+        var sentPCMBytes = pcm.count
         switch self {
         case .match(let profile):
             let reference: CachedVoiceReference
@@ -88,7 +90,7 @@ public enum SpeakerTranscription: Sendable {
             }
             field("response_format", "diarized_json")
             // Short recordings fit in a single block without server-side voice activity detection.
-            if recording.effectivePCMBytes > 30 * VoiceProfile.sampleRate * MemoryLayout<Int16>.size {
+            if pcm.count > 30 * VoiceProfile.sampleRate * MemoryLayout<Int16>.size {
                 field("chunking_strategy", "auto")
             }
             field("known_speaker_names[]", Self.speakerName)
@@ -96,9 +98,13 @@ public enum SpeakerTranscription: Sendable {
             sentPCMBytes += reference.pcmBytes
         case .quietRoom:
             field("response_format", "json")
-            if locale == "ko-en" {
-                field("languages[]", "ko")
-                field("languages[]", "en")
+            // Older models take neither, and detect the language when more than one is expected.
+            if modelName == Self.quietRoomModel {
+                if locale == "ko-en" {
+                    field("languages[]", "ko")
+                    field("languages[]", "en")
+                }
+                for keyword in keywords { field("keywords[]", keyword) }
             }
         }
         if let language = Self.languageCode(for: locale) { field("language", language) }
@@ -139,19 +145,17 @@ public enum SpeakerTranscription: Sendable {
             lastStart = start
             segments.append(Segment(speaker: speaker, text: text.trimmingCharacters(in: .whitespacesAndNewlines), start: start, end: end))
         }
-        let matched = segments.filter { segment in
-            segment.speaker == speakerName && !segments.contains { other in
+        let own = segments.filter { $0.speaker == speakerName }
+        let matched = own.filter { segment in
+            !segments.contains { other in
                 other.speaker != speakerName && segment.start < other.end && other.start < segment.end
             }
         }
         let text = matched.map(\.text).joined(separator: " ")
         guard !text.isEmpty else {
-            let hasTarget = segments.contains { $0.speaker == speakerName }
-            throw SpeakWayError.message(hasTarget
-                ? "Your words overlapped another voice too closely to separate. Try again with less overlap."
-                : "No words were confidently matched to your voice. Check the sample or try speaking more clearly.")
+            throw own.isEmpty ? unmatched : SpeakWayError.message("Your words overlapped another voice too closely to separate. Record again with less overlap.")
         }
-        return Result(text: text, audioSeconds: duration)
+        return Result(text: text, audioSeconds: duration, leavesOutWords: matched.count < own.count)
     }
 
     private struct Segment {
@@ -171,6 +175,8 @@ public enum SpeakerTranscription: Sendable {
                          "de-DE": "de", "zh-CN": "zh", "pt-BR": "pt"]
         return languages[locale]
     }
+
+    public static let unmatched = SpeakWayError.message("No words were confidently matched to your voice. Check your voice sample in Settings, then try again.")
 
     private static func malformedResponse() -> SpeakWayError {
         .message("OpenAI returned malformed speaker labels. Your recording was not transcribed; try again.")

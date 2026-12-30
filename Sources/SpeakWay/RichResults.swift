@@ -9,6 +9,13 @@ struct ResultContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            // Above the text, because a long result scrolls.
+            if let note = result.note {
+                Label(note, systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("resultNote")
+            }
             FormattedText(document: document)
             if mode == .ask && !result.sources.isEmpty {
                 Divider()

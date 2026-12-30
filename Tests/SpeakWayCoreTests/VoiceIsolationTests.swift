@@ -51,17 +51,10 @@ func microphoneConversionPreservesVoiceWithAdditionalProcessingChannels(channels
                     ? 0.12 * sin(2 * .pi * 220 * time) : 0.8 * sin(2 * .pi * 880 * time))
             }
         }
-        let converted = try #require(AVAudioPCMBuffer(pcmFormat: output, frameCapacity: 2080))
-        var supplied = false
-        var error: NSError?
-        let status = converter.convert(to: converted, error: &error) { _, state in
-            if supplied { state.pointee = .noDataNow; return nil }
-            supplied = true; state.pointee = .haveData; return buffer
-        }
-        if let error { throw error }
-        #expect(status != .error)
+        let converted = try MicrophoneAudio.convert(buffer, with: converter, last: chunk == 23)
         pcm.append(Data(bytes: converted.int16ChannelData![0], count: Int(converted.frameLength) * 2))
     }
+    #expect(pcm.count / 2 == 24 * 4096 / 2) // The end of the last word is there too.
     // Independent expected RMS for a 0.12-amplitude sine, after float-to-PCM16 conversion.
     let energy = pcm.withUnsafeBytes { bytes in
         bytes.bindMemory(to: Int16.self).reduce(0.0) { $0 + pow(Double($1), 2) }
@@ -266,21 +259,19 @@ private func expectAAC(_ audio: Data, seconds: Double, silenceAtEachEnd: Double)
     #expect(abs(samples.count - last - 1 - padding) <= 1024)
 }
 
-@Test func diarizedRequestTrimsOnlyTheRecordingAndSendsAACWithSupportedFields() async throws {
+@Test func diarizedRequestSendsTheWholeRecordingAsAACWithSupportedFields() async throws {
     let silence = Data(repeating: 0, count: 48_000)
     var samples = VoiceSamples()
     samples[.english] = try VoiceProfile(pcm: silence + samplePCM(seconds: 3, amplitude: 1_200))
     samples[.korean] = try VoiceProfile(pcm: samplePCM(seconds: 3, amplitude: 1_900) + silence)
     let cached = try #require(try VoiceReferenceCache().reference(for: samples, locale: "ko-en"))
     let profile = cached.profile
-    let padding = Data(repeating: 0, count: 15 * 48_000)
+    let padding = Data(repeating: 0, count: 14 * 48_000)
     let recording = padding + samplePCM(seconds: 1) + padding
     let upload = try await SpeakerTranscription.match(profile).prepare(
         pcm: recording, key: " test-key ", locale: "en-US", cachedReference: cached)
     let request = upload.request
-    // The 31-second input becomes 1 second of speech with 200 ms on either side.
-    let sentRecordingBytes = 48_000 + 2 * 9_600
-    #expect(upload.sentPCMBytes == sentRecordingBytes + profile.pcm.count)
+    #expect(upload.sentPCMBytes == recording.count + profile.pcm.count)
     #expect(upload.modelName == "gpt-4o-transcribe-diarize")
     #expect(throws: (any Error).self) { try upload.transcript(from: Data(#"{"text":"uncertain speaker"}"#.utf8)) }
     #expect(request.url?.absoluteString == "https://api.openai.com/v1/audio/transcriptions" && request.httpMethod == "POST")
@@ -313,18 +304,7 @@ private func expectAAC(_ audio: Data, seconds: Double, silenceAtEachEnd: Double)
     let recordingAudio = body[audioStart..<audioEnd]
     #expect(body.count < upload.sentPCMBytes / 3)
     try expectAAC(referenceAudio, seconds: 8, silenceAtEachEnd: 1)
-    try expectAAC(recordingAudio, seconds: 1.4, silenceAtEachEnd: 0.2)
-}
-
-@Test(arguments: [(2_000, 120), (8_000, 320)])
-func uploadTrimsEdgesAtTheRMSFloorOrFourPercentOfPeak(peak: Int16, threshold: Int16) throws {
-    let edge = samplePCM(seconds: 1, amplitude: threshold)
-    let soft = samplePCM(seconds: 0.5, amplitude: threshold + 1)
-    let middle = soft + Data(count: 48_000) + samplePCM(seconds: 0.5, amplitude: peak)
-    // Start on an odd byte to cover sliced PCM. Keep the quiet passage between voiced windows.
-    let pcm = (Data([0]) + edge + middle + edge).dropFirst()
-    let upload = try UploadAudio(pcm: pcm, trimSilence: true)
-    #expect(upload.effectivePCMBytes == middle.count + 2 * 9_600)
+    try expectAAC(recordingAudio, seconds: 29, silenceAtEachEnd: 14)
 }
 
 @Test func diarizedRequestKeepsSilenceAndHonorsLanguageChunkingAndSizeLimits() async throws {
@@ -398,7 +378,7 @@ func uploadTrimsEdgesAtTheRMSFloorOrFourPercentOfPeak(peak: Int16, threshold: In
     let recording = samplePCM(seconds: 1)
     let cached = try CachedVoiceReference(profile: VoiceProfile(pcm: samplePCM()))
     for locale in ["ko-en", "ko-KR", "auto"] {
-        let upload = try await SpeakerTranscription.quietRoom.prepare(
+        let upload = try await SpeakerTranscription.quietRoom().prepare(
             pcm: recording, key: "key", locale: locale, cachedReference: cached)
         let body = try #require(upload.request.httpBody)
         #expect(body.range(of: Data(cached.dataURL.utf8)) == nil)
@@ -412,9 +392,9 @@ func uploadTrimsEdgesAtTheRMSFloorOrFourPercentOfPeak(peak: Int16, threshold: In
         #expect(fields.contains("name=\"language\"\r\n\r\nko\r\n") == (locale == "ko-KR"))
         #expect(upload.sentPCMBytes == recording.count && upload.modelName == "gpt-transcribe")
     }
-    let upload = try await SpeakerTranscription.quietRoom.prepare(pcm: recording, key: "key", locale: "en-US")
+    let upload = try await SpeakerTranscription.quietRoom().prepare(pcm: recording, key: "key", locale: "en-US")
     let response = Data(#"{"text":"Bonjour, 다음 주.","usage":{"type":"duration","seconds":1.0}}"#.utf8)
-    #expect(try upload.transcript(from: response) == "Bonjour, 다음 주.")
+    #expect(try upload.transcript(from: response).text == "Bonjour, 다음 주.")
     #expect(upload.providerDuration(in: response) == 1.0)
     for invalid in [#"{"text":"  "}"#, #"{"error":{"message":"failure"},"text":"details"}"#,
                     #"{"text":"mixed speakers","segments":[]}"#] {
@@ -488,7 +468,7 @@ private final class SpeechTestProtocol: URLProtocol, @unchecked Sendable {
     let response = Data(#"{"text":"UNFILTERED: include every voice","duration":3.4,"segments":[{"speaker":"speaker_0","text":"Video voice first","start":0,"end":0.8},{"speaker":"me","text":"안녕하세요","start":1,"end":1.5},{"speaker":"speaker_1","text":"Someone nearby","start":1.7,"end":2.1},{"speaker":"me","text":"the meeting is tomorrow.","start":2.2,"end":3.1}]}"#.utf8)
     let result = try SpeakerTranscription.decodeMatchedResponse(response)
     #expect(result.text == "안녕하세요 the meeting is tomorrow.")
-    #expect(result.audioSeconds == 3.4)
+    #expect(result.audioSeconds == 3.4 && !result.leavesOutWords)
 }
 
 @Test func diarizedResponseFailsClosedForMissingMatchesLabelsMalformedOrderAndOverlap() throws {
@@ -502,7 +482,8 @@ private final class SpeechTestProtocol: URLProtocol, @unchecked Sendable {
     }
 
     let partiallyOverlapped = Data(#"{"segments":[{"speaker":"me","text":"ambiguous words","start":0,"end":1.1},{"speaker":"speaker_1","text":"nearby overlap","start":0.9,"end":1.2},{"speaker":"me","text":"keep these words","start":1.3,"end":2}]}"#.utf8)
-    #expect(try SpeakerTranscription.decodeMatchedResponse(partiallyOverlapped).text == "keep these words")
+    let partial = try SpeakerTranscription.decodeMatchedResponse(partiallyOverlapped)
+    #expect(partial.text == "keep these words" && partial.leavesOutWords)
     let onlyOverlap = Data(#"{"segments":[{"speaker":"me","text":"ambiguous words","start":0,"end":1.1},{"speaker":"speaker_1","text":"nearby overlap","start":0.9,"end":1.2}]}"#.utf8)
     #expect(throws: (any Error).self) { try SpeakerTranscription.decodeMatchedResponse(onlyOverlap) }
 }

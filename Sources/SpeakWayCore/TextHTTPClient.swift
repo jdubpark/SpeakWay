@@ -9,6 +9,7 @@ public final class TextHTTPClient {
     public func post(url: URL, body: [String: Any], provider: String, headers: [String: String] = [:],
                      streaming: Bool = false,
                      onStart: @escaping @MainActor () -> Void = {},
+                     onRejected: @escaping @MainActor () -> Void = {},
                      onPreview: @escaping @MainActor (String) -> Void = { _ in },
                      onResponse: @escaping @MainActor (Data) -> Void = { _ in }) async throws -> Data {
         var request = URLRequest(url: url)
@@ -20,6 +21,7 @@ public final class TextHTTPClient {
         if !streaming {
             let (data, response) = try await session.data(for: request)
             await onResponse(data)
+            if Self.rejected(response) { await onRejected() }
             try Task.checkCancellation()
             try validate(response, provider: provider)
             await onStart()
@@ -28,6 +30,7 @@ public final class TextHTTPClient {
         let (bytes, response) = try await session.bytes(for: request)
         // Cancel only this request, including when returning before the SSE socket closes.
         defer { bytes.task.cancel() }
+        if Self.rejected(response) { await onRejected() }
         try validate(response, provider: provider)
         guard response.mimeType?.lowercased() == "text/event-stream" else {
             throw SpeakWayError.providerUnavailable("OpenAI did not return a response stream. Your transcript is still available.")
@@ -52,6 +55,11 @@ public final class TextHTTPClient {
         } onCancel: {
             bytes.task.cancel()
         }
+    }
+
+    /// An HTTP 4xx answer means the provider did no work. A 5xx or a lost connection leaves that unknown.
+    private static func rejected(_ response: URLResponse) -> Bool {
+        (response as? HTTPURLResponse).map { (400..<500).contains($0.statusCode) } ?? false
     }
 
     private func validate(_ response: URLResponse, provider: String) throws {

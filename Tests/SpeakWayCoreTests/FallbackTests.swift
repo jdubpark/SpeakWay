@@ -58,6 +58,12 @@ import Testing
     }, fallback: { TextResult(text: "Unused") })
     #expect(slowButStarted.text == "OpenAI finished" && slowButStarted.note == nil)
 
+    // Without a fallback there is nothing to switch to, so a slow start is allowed to finish.
+    let slowWithoutFallback = try await TextFallback.run(startBudget: .milliseconds(50), note: "n", primary: { started in
+        try await Task.sleep(for: .milliseconds(150)); started(); return TextResult(text: "OpenAI answered late")
+    }, fallback: nil)
+    #expect(slowWithoutFallback.text == "OpenAI answered late")
+
     // Cancelling the turn cancels the attempt and never reaches the fallback.
     var fallbacks = 0
     let task = Task { @MainActor in

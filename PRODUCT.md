@@ -52,4 +52,4 @@ These choices define the first runnable version:
 
 ## Status
 
-Version 0.1.0 runs the OpenAI path above. Settings shows OpenAI for speech and for text, with an OpenAI key field and an optional DeepSeek fallback key used only when OpenAI fails. Local speech, Cartesia, Apple Intelligence, Ollama, and Thinking Machines remain in the source and are not offered in Settings.
+Version 0.1.0 runs the OpenAI path above. Settings shows OpenAI for speech and for text, with an OpenAI key field and an optional DeepSeek fallback key used only when OpenAI fails. Apple Intelligence, Ollama, and Thinking Machines remain in the source and are not offered in Settings.

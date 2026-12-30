@@ -123,6 +123,17 @@ import Testing
     #expect(voice.phase == .idle)
 }
 
+@Test @MainActor func aResultThatMayLackWordsIsNotTypedOverTheLiveText() async throws {
+    var settings = Settings(); settings.liveDictation = true
+    let field = EditableField(), speech = ControlledSpeech(), voice = VoiceController()
+    speech.capturesEverything = false; speech.text = "Send five hundred"; speech.lateText = "Send five hundred and"
+    voice.didFinish = { _, _ in voice.completeLiveDictation() }
+    voice.start(mode: .dictate, selection: "", settings: settings, session: speech, liveTarget: field) { _, _ in TextResult(text: "Send 500.") }
+    try await eventually { field.text as String == "Before Send five hundred| after" }
+    voice.finish(); try await eventually { voice.phase == .ready }
+    #expect(voice.liveDictationStatus == .paused && field.text as String == "Before Send five hundred| after")
+}
+
 @Test @MainActor func onlyOptedInDictationCanWriteLive() async throws {
     for (mode, enabled, autoInsert, onlyMyVoice) in [
         (VoiceMode.ask, true, true, false), (.translate, true, true, false),

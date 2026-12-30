@@ -19,6 +19,12 @@ private let responseReceipt = Data(#"{"model":"gpt-6-luna","status":"incomplete"
     #expect(record.knownCostUSD == Decimal(string: "0.0203345"))
 }
 
+@Test func onlySearchActionsCountAsPaidSearches() {
+    var record = UsageRecord(mode: .ask, kind: .text, model: "gpt-6-luna")
+    record.receiveResponse(Data(#"{"model":"gpt-6-luna","status":"completed","usage":{"input_tokens":100,"output_tokens":10},"output":[{"type":"web_search_call","action":{"type":"search"}},{"type":"web_search_call","action":{"type":"open_page"}},{"type":"web_search_call","action":{"type":"find_in_page"}}]}"#.utf8))
+    #expect(record.searchCalls == 1 && record.searchCostUSD == Decimal(string: "0.01"))
+}
+
 @Test func tierContextThresholdAndUnsupportedModelsHaveExplicitPrices() {
     let tokens = TokenUsage(input: 1000, cached: 200, cacheWrite: 100, output: 500)
     #expect(UsagePricing.textCost(model: "gpt-6-luna-2026-09-01", usage: tokens, tier: "priority") == Decimal(string: "0.000669"))
@@ -28,6 +34,7 @@ private let responseReceipt = Data(#"{"model":"gpt-6-luna","status":"incomplete"
     #expect(UsagePricing.textCost(model: "gpt-6-luna-custom", usage: tokens, tier: "default") == nil)
     #expect(UsagePricing.textCost(model: "gpt-6-luna", usage: tokens, tier: "unknown") == nil)
     #expect(UsagePricing.speechCost(model: "gpt-live-transcribe", seconds: 30) == Decimal(string: "0.0085"))
+    #expect(UsagePricing.speechCost(model: "gpt-4o-transcribe-diarize", seconds: 60) == Decimal(string: "0.006"))
     #expect(UsagePricing.speechCost(model: "custom-speech", seconds: 30) == nil)
 }
 
@@ -86,6 +93,19 @@ private let responseReceipt = Data(#"{"model":"gpt-6-luna","status":"incomplete"
     meter.finish(providerSeconds: nil, completed: false)
     #expect(store.records.count == 1 && store.records[0].audioSeconds == 32)
     #expect(store.records[0].basis == .provider && store.records[0].state == .completed)
+}
+
+@Test @MainActor func aRefusedUploadCostsNothingButACancelledOneKeepsItsEstimate() {
+    let store = UsageStore(directory: nil)
+    for refused in [true, false] {
+        let meter = SpeechUsageMeter(store: store, mode: .dictate, model: "gpt-4o-transcribe-diarize")
+        meter.willSendAudio()
+        meter.didSendAudio(bytes: 48_000 * 60)
+        if refused { meter.reject() } else { meter.finish(providerSeconds: nil, completed: false) }
+        let record = store.records[0]
+        #expect(!record.hasUnknownCost && record.state == .interrupted)
+        #expect(record.knownCostUSD == (refused ? 0 : Decimal(string: "0.006")))
+    }
 }
 
 @Test @MainActor func corruptUsageFilesArePreservedAndTotalsAreFlagged() async throws {

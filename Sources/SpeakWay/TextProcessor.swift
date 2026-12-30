@@ -67,23 +67,23 @@ import SpeakWayCore
         usage?.record(receipt)
         defer { receipt.interrupt(); usage?.record(receipt) }
         let data = try await client.post(url: URL(string: "https://api.openai.com/v1/responses")!, body: body, provider: "OpenAI",
-                                         headers: ["Authorization": "Bearer \(key)"], streaming: true, onStart: onStart, onPreview: onPreview) { data in
-            receipt.receiveResponse(data)
-        }
+                                         headers: ["Authorization": "Bearer \(key)"], streaming: true, onStart: onStart,
+                                         onRejected: { receipt.rejected() }, onPreview: onPreview,
+                                         onResponse: { receipt.receiveResponse($0) })
         return try ProviderWire.decodeResponse(data)
     }
 
     /// The fallback has no web search tool, so Ask runs with search declared unavailable.
     private static func deepSeek(_ request: TextRequest, key: String, usage: UsageStore?) async throws -> TextResult {
         let request = TextRequest(mode: request.mode, transcript: request.transcript, selection: request.selection,
-                                  preContext: request.preContext, targetLanguage: request.targetLanguage, webSearch: false)
+                                  preContext: request.preContext, targetLanguage: request.targetLanguage, webSearch: false,
+                                  keywords: request.keywords)
         let body = ProviderWire.deepSeekBody(request: request, model: TextFallback.model)
         var receipt = UsageRecord(mode: request.mode, kind: .text, model: TextFallback.model)
         usage?.record(receipt)
         defer { receipt.interrupt(); usage?.record(receipt) }
-        let data = try await client.post(url: TextFallback.url, body: body, provider: "DeepSeek", headers: ["Authorization": "Bearer \(key)"]) { data in
-            receipt.receiveResponse(data)
-        }
+        let data = try await client.post(url: TextFallback.url, body: body, provider: "DeepSeek", headers: ["Authorization": "Bearer \(key)"],
+                                         onRejected: { receipt.rejected() }, onResponse: { receipt.receiveResponse($0) })
         return try ProviderWire.decodeDeepSeek(data)
     }
 }
